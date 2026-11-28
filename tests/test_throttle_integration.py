@@ -58,7 +58,6 @@ class TestFileOverrideIntegration(TestCase):
         # Attach throttlers (simulating ffmpeg start)
         coord.attach(9998)
         coord.attach(9997)
-
         # Now simulate file override: touch mediakit_cpu_3 in the private dir
         filepath = os.path.join(override_dir, 'mediakit_cpu_3')
         try:
@@ -81,35 +80,115 @@ class TestFileOverrideIntegration(TestCase):
         coord.detach(9998)
         coord.detach(9997)
 
+    def test_detach_joins_throttler_thread(self):
+        """detach 必须等线程真的退出: 否则它睡醒后会给已回收的 PID 发信号,
+        日志也会落到测试收尾之后 (全量跑时表现为 I/O on closed file)."""
+        from utils.throttle.coordinator import CPULimiterCoordinator
+
+        coord = CPULimiterCoordinator(default_limit=100, auto_mode=True)
+        coord._stop_monitor()
+        coord.attach(9996)
+        thread = coord._throttlers[9996]['throttler']
+
+        coord.detach(9996)
+
+        self.assertFalse(thread.is_alive())
+
+    def test_attach_redistributes_budget_to_existing_workers(self):
+        """第二个 worker 进来时, 已有的 worker 必须让出一半预算 —— 否则
+        预算 400 / 1 个 worker = 400, 第二个进来后合计 600, 实际占用超出设定."""
+        from utils.throttle.coordinator import CPULimiterCoordinator
+
+        coord = CPULimiterCoordinator(default_limit=100, auto_mode=False)
+        coord._stop_monitor()
+        coord.attach(9988)
+        coord.set_manual_override(400)
+        self.assertEqual(coord._throttlers[9988]['throttler'].target, 400)
+
+        coord.attach(9989)
+
+        self.assertEqual(coord._throttlers[9988]['throttler'].target, 200, '旧 worker 必须让出一半')
+        self.assertEqual(coord._throttlers[9989]['throttler'].target, 200)
+        coord.detach(9988)
+        coord.detach(9989)
+
+    def test_detach_redistributes_budget_to_survivors(self):
+        """一个 worker 结束后, 剩下的必须拿到重新分配的预算. 否则在手动 override
+        模式下 (没有 2s 定时推送) 最后一个 worker 会永远困在 预算/N."""
+        from utils.throttle.coordinator import CPULimiterCoordinator
+
+        coord = CPULimiterCoordinator(default_limit=100, auto_mode=False)
+        coord._stop_monitor()
+        coord.attach(9994)
+        coord.attach(9995)
+        coord.set_manual_override(400)
+        self.assertEqual(coord._throttlers[9994]['throttler'].target, 200)
+        self.assertEqual(coord._throttlers[9995]['throttler'].target, 200)
+
+        coord.detach(9995)
+
+        self.assertEqual(coord._throttlers[9994]['throttler'].target, 400, '幸存者应该接管全部预算')
+        coord.detach(9994)
+
+    def test_zombie_cleanup_redistributes_budget(self):
+        """僵尸清理后同样要重新分配, 不能等下一次 override."""
+        from utils.throttle.coordinator import CPULimiterCoordinator
+
+        coord = CPULimiterCoordinator(default_limit=100, auto_mode=False)
+        coord._stop_monitor()
+        coord.attach(9990)
+        coord.attach(9991)
+        coord.set_manual_override(400)
+        coord._throttlers[9991]['throttler'].zombie = True
+
+        coord._cleanup_zombies()
+
+        self.assertNotIn(9991, coord._throttlers)
+        self.assertEqual(coord._throttlers[9990]['throttler'].target, 400)
+        coord.detach(9990)
+
+    def test_detach_returns_promptly(self):
+        """detach 挂在一个活进程的采样中间时也必须立即返回 —— 它挂在
+        execute() 的 finally 上, 每个 mv/cp/ffprobe/ffmpeg 都会走一次."""
+        import subprocess
+
+        from utils.throttle.coordinator import CPULimiterCoordinator
+
+        coord = CPULimiterCoordinator(default_limit=100, auto_mode=True)
+        coord._stop_monitor()
+        proc = subprocess.Popen(['/bin/sleep', '5'])
+        try:
+            coord.attach(proc.pid)
+            time.sleep(0.05)  # 让它进入一次采样睡眠
+            started = time.monotonic()
+            coord.detach(proc.pid)
+            elapsed = time.monotonic() - started
+        finally:
+            proc.kill()
+
+        self.assertLess(elapsed, 0.25, f'detach 阻塞了 {elapsed * 1000:.0f}ms')
+
     @mock.patch('os.kill')
     def test_throttler_sends_sigstop_after_override_to_low_value(self, mock_kill):
         """Throttler sends SIGSTOP when target drops from 100 to a low value."""
-        from utils.throttle.throttler import ProcessThrottler
+        from utils.throttle.throttler import WINDOW_SIZE, ProcessThrottler
 
         throttler = ProcessThrottler(pid=9999, target_fn=lambda: 100)
 
-        # Fill sliding window with high values (simulating 100% CPU)
-        throttler._samples.extend([100.0, 100.0, 100.0, 100.0, 100.0])
+        # 一个完整窗口的 100% 占用: 恰好等于目标, 不该动手
+        throttler._samples.extend([100.0] * (WINDOW_SIZE - 1))
         throttler._is_stopped_state = False
-
-        # Mock _sample_cpu to return a steady value
         throttler._sample_cpu = mock.Mock(return_value=100.0)
 
-        # Run one cycle at target=100: avg(100) > 100? → No, so no SIGSTOP
         throttler._loop_once()
         mock_kill.assert_not_called()
 
-        # Now change target to 1 (simulating file override)
+        # 模拟 override 把预算压到 1: 同一份样本立刻变成超预算
         throttler.target = 1
+        throttler._samples.extend([100.0] * WINDOW_SIZE)
 
-        # Fill sliding window again (the append in _loop_once above would have
-        # shifted things, but let's set a stable state)
-        throttler._samples.extend([50.0, 50.0, 50.0, 50.0])
-
-        # Run one cycle at target=1: avg(50) > 1? → Yes → SIGSTOP!
         throttler._loop_once()
 
-        # Verify SIGSTOP was sent
         mock_kill.assert_called_with(9999, signal.SIGSTOP)
         self.assertTrue(throttler._is_stopped_state)
 

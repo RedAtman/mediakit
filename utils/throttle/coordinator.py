@@ -119,16 +119,35 @@ class CPULimiterCoordinator:
 
             throttler = ProcessThrottler(pid=pid, target_fn=target_fn)
             self._throttlers[pid] = {'throttler': throttler, 'started_at': time.time()}
+            # 线程在锁外 start: 它的第一次采样就会调 target_fn (要拿同一把锁)
             throttler.start()
             logger.info('Attached throttler for PID %d', pid)
+        # 新 worker 进来必须重分预算, 否则已有 worker 继续按旧的除数拿超额:
+        # 预算 400 时 1 个 worker 拿 400, 第二个进来后旧的仍是 400 (合计 600).
+        self._apply_target_to_all()
+
+    @staticmethod
+    def _stop_and_join(pid: int, info: dict):
+        """停线程并等它真的退出.
+
+        只 stop() 不 join 的话, 线程可能正停在 _sample_cpu 的 sleep 里: 醒来后
+        还会给一个已经被回收的 PID 发 SIGSTOP/SIGCONT, 并在测试收尾后才写日志.
+        """
+        throttler = info['throttler']
+        throttler.stop()
+        if throttler.is_alive() and throttler is not threading.current_thread():
+            throttler.join(timeout=5.0)
 
     def detach(self, pid: int):
         """Unregister a process and stop its throttler."""
         with self._lock:
             info = self._throttlers.pop(pid, None)
         if info:
-            info['throttler'].stop()
+            self._stop_and_join(pid, info)
             logger.info('Detached throttler for PID %d', pid)
+            # 预算要按活跃 worker 数重分: 手动 override 模式下没有定时推送,
+            # 不重分的话最后一个 worker 会永远困在 预算/N.
+            self._apply_target_to_all()
 
     def set_manual_override(self, target: int):
         """Set a manual CPU budget (total, distributed across workers)."""
@@ -215,10 +234,14 @@ class CPULimiterCoordinator:
         """Remove zombie throttlers."""
         with self._lock:
             zombies = [pid for pid, info in self._throttlers.items() if info['throttler'].zombie]
-            for pid in zombies:
-                info = self._throttlers.pop(pid)
-                info['throttler'].stop()
-                logger.info('Cleaned up zombie throttler for PID %d', pid)
+            dropped = [(pid, self._throttlers.pop(pid)) for pid in zombies]
+        # join 放在锁外: 线程可能还要跑完一次采样, 不该阻塞 monitor 的其它工作
+        for pid, info in dropped:
+            self._stop_and_join(pid, info)
+            logger.info('Cleaned up zombie throttler for PID %d', pid)
+        if dropped:
+            # 同 detach: 少了一个 worker, 剩下的应该接管它的预算
+            self._apply_target_to_all()
 
     def _monitor_loop(self):
         """Background monitor loop: load, file overrides, cleanup."""
