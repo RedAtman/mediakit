@@ -29,3 +29,27 @@ class TestMediaStateProgress(TestCase):
         written = self._written_values(total=10, current=5)
 
         self.assertEqual(written[-1], 0.5)
+
+    def test_writes_are_throttled_by_time_not_only_by_step(self):
+        """长片上 0.1% 可能是好几分钟: 落库必须还有时间下限, 否则看起来像卡死."""
+        model = mock.MagicMock()
+        progress = MediaStateProgress(total=1_000_000, model=model)  # 0.1% = 1000 帧
+
+        clock = [1000.0]
+        with mock.patch('src.progress.time.monotonic', side_effect=lambda: clock[0]):
+            for tick in range(60):  # 60 次 percent 变化, 每次 1 秒, 帧率低到不跨步
+                progress.current = 10 * tick  # 最多 590 帧 < 1000 帧 (一个步进都没有)
+                clock[0] += 1.0
+
+        writes = model.update_state.call_count
+        # 60 秒里按 15 秒下限应写约 4-5 次; 纯步进则一次都不会写
+        self.assertGreaterEqual(writes, 3, f'只有 {writes} 次写入, 时间下限没生效')
+        self.assertLessEqual(writes, 6)
+
+    def test_first_change_always_writes(self):
+        model = mock.MagicMock()
+        progress = MediaStateProgress(total=1_000_000, model=model)
+
+        progress.current = 1
+
+        self.assertEqual(model.update_state.call_count, 1)

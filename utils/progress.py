@@ -60,6 +60,15 @@ class BaseProgress:
         if abs(value - self._previous_step_percent) >= self.PERCENT_STEP:
             self.__after_percent_step__()
             self._previous_step_percent = value
+        # 步进之外也通知一次: 需要按"时间"节流的实现 (写 DB) 才能不被步进粒度困住
+        self.__after_percent_change__(value)
+
+    def __after_percent_change__(self, value: float) -> None:
+        """每次 percent 更新都会调到这里.
+
+        默认什么也不做 (渲染型进度条靠步进来刷新). 存在的理由: 写库的实现不能只靠
+        PERCENT_STEP —— 几小时的长片上 0.1% 就是好几分钟, 观测者会以为卡死了.
+        """
 
     def __before_current_setter__(self, value: int):
         return value
