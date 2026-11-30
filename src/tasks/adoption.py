@@ -81,7 +81,7 @@ def _watch(task, monitor_for) -> None:
     monitor = None
     if monitor_for is not None:
         try:
-            monitor = monitor_for(task.input_path)
+            monitor = monitor_for(task)
         except Exception:  # noqa: BLE001 — 进度读不到也要继续盯着进程
             logger.exception('Cannot build a progress monitor for adopted task %s', task.key)
 
@@ -100,7 +100,7 @@ def _watch(task, monitor_for) -> None:
 def adopt_previous_tasks(attach, monitor_for=None) -> int:
     """定案已死的长任务, 收养还活着的; 返回收养数量.
 
-    `attach(pid)` 与 `monitor_for(input_path)` 都由调用方注入 (节流协调器 / 进度管道),
+    `attach(pid)` 与 `monitor_for(task)` 都由调用方注入 (节流协调器 / 进度管道),
     这样这里不依赖调度器或 ffmpeg 细节.
     """
     adopted = 0

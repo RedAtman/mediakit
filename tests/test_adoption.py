@@ -163,13 +163,14 @@ class AdoptionProgressTest(unittest.TestCase):
         os.unlink(self.progress.name)
 
     def _monitor(self, _input_path):
-        from src.progress import MediaStateProgress
         from utils.command import ProgressMonitor
         from utils.process.parser import FfmpegCurrentFrameStdoutParser
 
         with session(Base.metadata) as s:
             media = s.query(Media).filter(Media.md5 == self.MD5).first()
             s.expunge(media)
+        from src.progress import MediaStateProgress
+
         return ProgressMonitor(FfmpegCurrentFrameStdoutParser, [MediaStateProgress(total=self.FRAMES, model=media)])
 
     def _state(self):
@@ -177,7 +178,14 @@ class AdoptionProgressTest(unittest.TestCase):
             return s.query(Media).filter(Media.md5 == self.MD5).first().state
 
     def test_adoption_follows_the_progress_file_into_the_media_row(self):
-        with mock.patch('src.tasks.adoption._ALIVE_POLL_SECONDS', 0.02):
+        # 这里只关心"收养是否把进度喂进 DB", 不是写入节奏 -> 关掉时间下限,
+        # 让每一次 percent 变化都落库, 断言才能精确到某一帧.
+        from src.progress import MediaStateProgress
+
+        with (
+            mock.patch('src.tasks.adoption._ALIVE_POLL_SECONDS', 0.02),
+            mock.patch.object(MediaStateProgress, 'EMIT_INTERVAL', 0.0),
+        ):
             adoption.adopt_previous_tasks(lambda pid: None, self._monitor)
             with open(self.progress.name, 'a') as handle:  # 进程还在写
                 handle.write('frame=60\n')
@@ -202,3 +210,31 @@ class AdoptionProgressTest(unittest.TestCase):
 
         self.assertEqual([t.key for t in running.all_tasks()], [])
         self.assertEqual(self._state().get('compress'), StateChoices.finished)
+
+
+def test_monitor_for_adopted_does_not_hash_the_whole_input(monkeypatch):
+    """收养不该为"拿 model + 总帧数"去构造 BaseMedia —— 它的 __init__ 会整文件算 md5.
+
+    实测: 三个被收养的 0.66/1.97/3.10 GB 输入并发算 md5, 进度管道要 40~172 秒后才
+    建起来, 期间 DB 的 compress 值冻住, 还多出 5.7GB 的磁盘读和三个编码抢 IO.
+    """
+    from src.schedulers.watcher import WatcherScheduler
+
+    scheduler = WatcherScheduler()
+    scheduler._watched_paths = {'/tmp/adopt-root'}
+    scheduler._media_type = 'video'
+
+    def boom(*args, **kwargs):
+        raise AssertionError('收养路径又去构造 BaseMedia 了 (会整文件算 md5)')
+
+    monkeypatch.setattr('folder.make_media', boom)
+    monkeypatch.setattr('base.media.BaseMedia.__init__', boom)
+
+    task = mock.Mock(key='a' * 32, input_path='/tmp/adopt-root/clip.mp4')
+    with (
+        mock.patch('base.video.probe_frames', return_value=1000),
+        mock.patch('src.schedulers.watcher._media_row', return_value=mock.Mock()),
+    ):
+        monitor = scheduler._monitor_for_adopted(task)
+
+    assert monitor is not None, '应当能直接建出进度管道 (不经过 BaseMedia)'

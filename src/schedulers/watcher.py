@@ -99,6 +99,18 @@ def _make_watched_task(scheduler, media, opts=None):
     return task
 
 
+def _media_row(md5: str):
+    """任务键 (输入 md5) 对应的 media 行; 不存在返回 None."""
+    from src.models._session import session
+    from src.models.media import Base, Media
+
+    with session(Base.metadata) as s:
+        row = s.query(Media).filter(Media.md5 == md5).first()
+        if row is not None:
+            s.expunge(row)
+        return row
+
+
 class WatcherScheduler:
     # 未加载配置时的空 Resolver: 所有查询退回"整轮缺省", 行为与旧版一致.
     # 放在类上而不是 __init__, 是因为测试常用 object.__new__ 构造实例.
@@ -358,18 +370,29 @@ class WatcherScheduler:
         if adopted:
             logger.info('Adopted %d running task(s) from the previous session', adopted)
 
-    def _monitor_for_adopted(self, input_path: str):
+    def _monitor_for_adopted(self, task):
         """给收养的任务重建进度管道 (与自己的任务走同一套 tqdm/DB 进度).
 
-        没有它, 收养期间 state.compress 会冻在旧值 —— 进度文件明明在增长.
+        这里**不构造 BaseMedia**: 它的 __init__ 会整文件算 md5, 而 GB 级输入算一遍
+        要几十秒到几分钟 (三个并发 md5 + 三个 ffmpeg 读同一批文件, 实测 40~172s),
+        期间 DB 的 compress 值一直冻着. 收养只需要两样东西, 都能便宜拿到:
+        - 总帧数: probe_frames() 读容器元数据, 毫秒级;
+        - media 行: 任务键就是 md5, 直接查库.
         """
-        from folder import Folder, make_media
+        from base.video import probe_frames
+        from src.progress import MediaStateProgress
+        from utils.command import ProgressMonitor
+        from utils.process.parser import FfmpegCurrentFrameStdoutParser
+        from utils.progress import TqdmProgress
 
-        folder_path = self._watch_root_of(input_path)
-        if folder_path is None:
+        media = _media_row(task.key)
+        if media is None:
             return None
-        media = make_media(Folder(folder_path, self._media_type), input_path)
-        return media.monitor if media is not None else None
+        frames = probe_frames(task.input_path) or 10000000
+        return ProgressMonitor(
+            FfmpegCurrentFrameStdoutParser,
+            [TqdmProgress(total=frames, title=task.input_path), MediaStateProgress(total=frames, model=media)],
+        )
 
     def _watch_root_of(self, path: str) -> str | None:
         """输入文件属于哪个被监视的根目录 (最长前缀, 与 resolver 同口径)."""

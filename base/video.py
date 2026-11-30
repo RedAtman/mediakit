@@ -16,6 +16,29 @@ logger = logging.getLogger()
 __all__ = ['Video']
 
 
+def probe_frames(path: str, entry: str = 'nb_frames', count_frames: bool = False) -> Optional[int]:
+    """探测视频帧数, 拿不到返回 None.
+
+    只读容器元数据 (nb_frames, 毫秒级); count_frames=True 时才逐帧数 (慢, 只在
+    快路径拿不到时用). argv 列表 + 不走 shell: 路径里的 $ ` " \\ 不会被解释.
+
+    单独成函数是因为收养路径也需要帧数, 而它**不能**走 BaseMedia: 那里的 __init__
+    会整文件算 md5 —— 对 GB 级输入就是几十秒到几分钟的阻塞 (实测 40~172s).
+    """
+    command = [Video._FFPROBE_BIN, '-v', 'error']
+    if count_frames:
+        command.append('-count_frames')
+    command += ['-select_streams', 'v:0', '-show_entries', f'stream={entry}']
+    command += ['-of', 'default=nokey=1:noprint_wrappers=1', path]
+    try:
+        result = CommandExecutor.run(command).strip()
+    except Exception as err:
+        # ffprobe 对坏文件会非零退出, 这里当"没探到"而不是让整条任务失败
+        logger.debug('ffprobe %s failed on %s: %s', entry, path, err)
+        return None
+    return int(result) if result.isdigit() else None
+
+
 class Video(BaseMedia, MixinMediaTranscriber):
     _INCLUDE_TYPE = ['video']
 
@@ -165,22 +188,7 @@ class Video(BaseMedia, MixinMediaTranscriber):
         return [index for index, stream in enumerate(self.audio_streams) if stream.get('codec_name')]
 
     def _probe_frames(self, entry: str, count_frames: bool = False) -> Optional[int]:
-        """取一次帧数, 拿不到返回 None.
-
-        argv 列表 + 不走 shell: 路径里的 $ ` " \\ 不会再被解释, 也不用 grep/sed 管道.
-        """
-        command = [self._FFPROBE_BIN, '-v', 'error']
-        if count_frames:
-            command.append('-count_frames')
-        command += ['-select_streams', 'v:0', '-show_entries', f'stream={entry}']
-        command += ['-of', 'default=nokey=1:noprint_wrappers=1', self.path]
-        try:
-            result = CommandExecutor.run(command).strip()
-        except Exception as err:
-            # ffprobe 对坏文件会非零退出, 这里当"没探到"而不是让整条任务失败
-            logger.debug('ffprobe %s failed on %s: %s', entry, self.path, err)
-            return None
-        return int(result) if result.isdigit() else None
+        return probe_frames(self.path, entry=entry, count_frames=count_frames)
 
     @functools.cached_property
     def frames_count(self):
