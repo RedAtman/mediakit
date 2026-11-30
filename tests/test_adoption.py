@@ -7,6 +7,7 @@
 
 import os
 import tempfile
+import time
 import unittest
 import unittest.mock as mock
 
@@ -127,3 +128,77 @@ class AdoptionTest(unittest.TestCase):
         self.assertEqual(running.live_keys(), set())
         self._register()
         self.assertEqual(running.live_keys(), {self.md5})
+
+
+class AdoptionProgressTest(unittest.TestCase):
+    """收养的任务必须和自己的任务走同一套进度管道.
+
+    根因回归: `_watch` 原来只轮询"进程还在吗", 从不读进度文件, 于是 daemon 一重启,
+    正在跑的文件的 state.compress 就停在旧值 (实测一直卡在 0.0), 而进度文件明明在增长.
+    """
+
+    MD5 = 'f' * 32
+    FRAMES = 100
+
+    def setUp(self):
+        with session(Base.metadata) as s:
+            s.query(Media).delete()
+            s.query(RunningTask).delete()
+            s.add(Media(md5=self.MD5, title='clip', dirname='/tmp', ext='mp4'))
+            s.commit()
+
+        self.progress = tempfile.NamedTemporaryFile('w', suffix='.progress', delete=False)
+        self.progress.write('frame=10\n')
+        self.progress.close()
+        running.begin(
+            key=self.MD5,
+            input_path='/tmp/in.mp4',
+            output_path='/tmp/out.mp4',
+            pid=os.getpid(),
+            progress_path=self.progress.name,
+            stderr_path='/tmp/err.log',
+        )
+
+    def tearDown(self):
+        os.unlink(self.progress.name)
+
+    def _monitor(self, _input_path):
+        from src.progress import MediaStateProgress
+        from utils.command import ProgressMonitor
+        from utils.process.parser import FfmpegCurrentFrameStdoutParser
+
+        with session(Base.metadata) as s:
+            media = s.query(Media).filter(Media.md5 == self.MD5).first()
+            s.expunge(media)
+        return ProgressMonitor(FfmpegCurrentFrameStdoutParser, [MediaStateProgress(total=self.FRAMES, model=media)])
+
+    def _state(self):
+        with session(Base.metadata) as s:
+            return s.query(Media).filter(Media.md5 == self.MD5).first().state
+
+    def test_adoption_follows_the_progress_file_into_the_media_row(self):
+        with mock.patch('src.tasks.adoption._ALIVE_POLL_SECONDS', 0.02):
+            adoption.adopt_previous_tasks(lambda pid: None, self._monitor)
+            with open(self.progress.name, 'a') as handle:  # 进程还在写
+                handle.write('frame=60\n')
+            for _ in range(100):
+                if self._state().get('compress'):
+                    break
+                time.sleep(0.02)
+
+        self.assertGreater(self._state().get('compress') or 0, 0.0, 'DB 的 compress 值没有被更新')
+        self.assertAlmostEqual(float(self._state()['compress']), 60 / self.FRAMES, places=6)
+
+    def test_adoption_settles_when_the_process_disappears(self):
+        with open(self.progress.name, 'w') as handle:
+            handle.write('frame=10\nframe=100\nprogress=end\n')
+
+        with (
+            mock.patch('src.tasks.adoption._ALIVE_POLL_SECONDS', 0.02),
+            mock.patch('src.tasks.running.is_same_process', return_value=False),
+            mock.patch('src.tasks.adoption.file.soft_remove'),
+        ):
+            adoption.adopt_previous_tasks(lambda pid: None, self._monitor)
+
+        self.assertEqual([t.key for t in running.all_tasks()], [])
+        self.assertEqual(self._state().get('compress'), StateChoices.finished)

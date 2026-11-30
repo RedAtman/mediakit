@@ -19,6 +19,7 @@ from src.models.media import Base, Media
 from src.schemas import StateChoices
 from src.tasks import running
 from utils import file
+from utils.process.parser import FollowingFile
 
 logger = logging.getLogger()
 
@@ -50,16 +51,57 @@ def settle(task, ok: bool):
     logger.info('Settled adopted task %s: %s', task.key, 'finished' if ok else 'failed (will retry)')
 
 
-def _watch(task) -> None:
-    while running.is_same_process(task):
-        time.sleep(_ALIVE_POLL_SECONDS)
+class _LivenessProbe:
+    """进程是否还在 —— 带缓存.
+
+    FollowingFile 在 EOF 处每 50ms 问一次, 直接查库+psutil 会把 sqlite 打满.
+    """
+
+    def __init__(self, task, interval: float | None = None):
+        self._task = task
+        self._interval = _ALIVE_POLL_SECONDS if interval is None else interval
+        self._checked_at = 0.0
+        self._alive = True
+
+    def __call__(self) -> bool:
+        now = time.monotonic()
+        if now - self._checked_at >= self._interval:
+            self._alive = running.is_same_process(self._task)
+            self._checked_at = now
+        return self._alive
+
+
+def _watch(task, monitor_for) -> None:
+    """跟着进度文件一路读到进程结束, 然后结账.
+
+    与 run_detached 共用同一套管道 (FollowingFile -> ProgressMonitor -> tqdm/DB):
+    收养的意义就是"和自己跑的一样", 只判活不读进度会让 state.compress 冻在旧值.
+    """
+    probe = _LivenessProbe(task)
+    monitor = None
+    if monitor_for is not None:
+        try:
+            monitor = monitor_for(task.input_path)
+        except Exception:  # noqa: BLE001 — 进度读不到也要继续盯着进程
+            logger.exception('Cannot build a progress monitor for adopted task %s', task.key)
+
+    if monitor is None:
+        while probe():
+            time.sleep(_ALIVE_POLL_SECONDS)
+    else:
+        follower = FollowingFile(task.progress_path, probe)
+        try:
+            monitor.run(follower)
+        finally:
+            follower.close()
     settle(task, running.progress_finished(task))
 
 
-def adopt_previous_tasks(attach) -> int:
+def adopt_previous_tasks(attach, monitor_for=None) -> int:
     """定案已死的长任务, 收养还活着的; 返回收养数量.
 
-    `attach(pid)` 由调用方提供 (通常是 CPU 节流协调器), 这样这里不依赖调度器/节流层.
+    `attach(pid)` 与 `monitor_for(input_path)` 都由调用方注入 (节流协调器 / 进度管道),
+    这样这里不依赖调度器或 ffmpeg 细节.
     """
     adopted = 0
     for task in running.all_tasks():
@@ -68,7 +110,7 @@ def adopt_previous_tasks(attach) -> int:
                 attach(task.pid)
             except Exception:  # noqa: BLE001 — 收养失败也要继续跑, 只是不节流
                 logger.exception('Failed to attach throttling to adopted PID %d', task.pid)
-            threading.Thread(target=_watch, args=(task,), name=f'adopt-{task.key}', daemon=True).start()
+            threading.Thread(target=_watch, args=(task, monitor_for), name=f'adopt-{task.key}', daemon=True).start()
             adopted += 1
             logger.info('Adopted running task %s (PID %d)', task.key, task.pid)
         else:

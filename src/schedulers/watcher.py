@@ -354,9 +354,33 @@ class WatcherScheduler:
         from src.schedulers.folder import coordinator
         from src.tasks import adoption
 
-        adopted = adoption.adopt_previous_tasks(lambda pid: coordinator().attach(pid))
+        adopted = adoption.adopt_previous_tasks(lambda pid: coordinator().attach(pid), self._monitor_for_adopted)
         if adopted:
             logger.info('Adopted %d running task(s) from the previous session', adopted)
+
+    def _monitor_for_adopted(self, input_path: str):
+        """给收养的任务重建进度管道 (与自己的任务走同一套 tqdm/DB 进度).
+
+        没有它, 收养期间 state.compress 会冻在旧值 —— 进度文件明明在增长.
+        """
+        from folder import Folder, make_media
+
+        folder_path = self._watch_root_of(input_path)
+        if folder_path is None:
+            return None
+        media = make_media(Folder(folder_path, self._media_type), input_path)
+        return media.monitor if media is not None else None
+
+    def _watch_root_of(self, path: str) -> str | None:
+        """输入文件属于哪个被监视的根目录 (最长前缀, 与 resolver 同口径)."""
+        normalized = self._normalize_path(path)
+        matches = [root for root in self._watched_paths if self._is_under(normalized, root)]
+        return max(matches, key=len) if matches else None
+
+    @classmethod
+    def _is_under(cls, normalized_path: str, root: str) -> bool:
+        normalized_root = cls._normalize_path(root)
+        return normalized_path == normalized_root or normalized_path.startswith(normalized_root.rstrip('/') + '/')
 
     @staticmethod
     def _running_keys() -> set[str]:
