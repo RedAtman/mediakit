@@ -24,6 +24,20 @@ def isolated_sqlite(tmp_path, monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def isolated_task_hooks():
+    """`CommandExecutor.task_hooks` 是类属性: 某个用例调过 coordinator() 之后,
+    后面所有用例都会走"脱手"长任务路径, 用测试替身当任务键去写文件.
+
+    与 db/config 一样的隔离: 每个用例开始与结束都清掉, 让"是否脱手"由用例自己决定.
+    """
+    from utils.command import CommandExecutor
+
+    CommandExecutor.task_hooks = None
+    yield
+    CommandExecutor.task_hooks = None
+
+
+@pytest.fixture(autouse=True)
 def isolated_config(tmp_path, monkeypatch):
     """每个测试都在空配置目录下跑, 看不见开发者自己的 ~/.config/mediakit.
 

@@ -147,3 +147,6 @@ samples/
 tmp/
 __*/
 .worktrees/
+
+# 长任务的进度/错误日志 (CONFIG.STATE_DIR/tasks) 是运行态产物
+/tasks/

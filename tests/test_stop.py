@@ -29,16 +29,74 @@ class TestStopCommand(TestCase):
             self.assertEqual(mock_kill.call_count, 2)
             mock_kill.assert_has_calls([mock.call(99999, 0), mock.call(99999, signal.SIGTERM)])
 
+    def test_stop_force_permission_error_does_not_claim_success(self):
+        """杀进程组被拒时不能接着打印 \"Stop signal sent\" —— 什么都没发生."""
+        import builtins
+
+        self.pid_path.write_text('99999')
+        from src.schedulers.folder import _stop
+
+        with (
+            mock.patch('src.schedulers.folder._os.kill'),  # 判活探针: 让它看起来活着
+            mock.patch('src.schedulers.folder._os.getpgid', side_effect=lambda pid: 0 if pid == 0 else 88888),
+            mock.patch('src.schedulers.folder._os.killpg', side_effect=PermissionError),
+            mock.patch.object(builtins, 'print') as fake_print,
+        ):
+            _stop(force=True)
+
+        printed = ' '.join(str(call) for call in fake_print.call_args_list)
+        self.assertNotIn('Stop signal sent', printed)
+        self.assertIn('Permission denied', printed)
+
+    def test_kill_process_group_never_targets_our_own_group(self):
+        """和调用者同组的 daemon (前台/同 shell 后台启动) 只能杀它一个:
+        killpg 会把启动 stop 的 shell 一起杀掉 (实测把测试终端带走了)."""
+        from src.schedulers.folder import _kill_process_group
+
+        with (
+            mock.patch('src.schedulers.folder._os.getpgid', return_value=4242),  # 两者同组
+            mock.patch('src.schedulers.folder._os.killpg') as mock_killpg,
+            mock.patch('src.schedulers.folder._os.kill') as mock_kill,
+        ):
+            self.assertTrue(_kill_process_group(99999))
+
+        mock_killpg.assert_not_called()
+        mock_kill.assert_called_once_with(99999, signal.SIGKILL)
+
+    def test_kill_process_group_reports_already_gone_as_success(self):
+        from src.schedulers.folder import _kill_process_group
+
+        with mock.patch('src.schedulers.folder._os.killpg', side_effect=ProcessLookupError):
+            self.assertTrue(_kill_process_group(99999))
+
     def test_stop_force_sends_sigkill_to_pgroup(self):
         self.pid_path.write_text('99999')
         with mock.patch('src.schedulers.folder._os.kill') as mock_kill:
-            with mock.patch('src.schedulers.folder._os.getpgid', return_value=88888):
+            with mock.patch('src.schedulers.folder._os.getpgid', side_effect=lambda pid: 0 if pid == 0 else 88888):
                 with mock.patch('src.schedulers.folder._os.killpg') as mock_killpg:
                     from src.schedulers.folder import _stop
 
                     _stop(force=True)
                     mock_kill.assert_called_once_with(99999, 0)
                     mock_killpg.assert_called_once_with(88888, signal.SIGKILL)
+
+    def test_stop_does_not_wait_or_kill_running_tasks(self):
+        """stop 只发信号就走: 在飞的编码已脱手, 由下一个 daemon 收养.
+        旧实现会等到超时再 SIGKILL, 正是"重启打断编码"的根因."""
+        self.pid_path.write_text('99999')
+        from src.schedulers.folder import _stop
+
+        with (
+            mock.patch('src.schedulers.folder._os.kill') as mock_kill,
+            mock.patch('src.schedulers.folder._os.killpg') as mock_killpg,
+            mock.patch('time.sleep') as mock_sleep,
+        ):
+            _stop(force=False)
+
+        mock_killpg.assert_not_called()
+        # 一次是判活探针 (信号 0), 一次是真正的 SIGTERM
+        mock_kill.assert_has_calls([mock.call(99999, 0), mock.call(99999, signal.SIGTERM)])
+        mock_sleep.assert_not_called()
 
     def test_stop_no_pid_file_reports_no_daemon(self):
         if self.pid_path.exists():

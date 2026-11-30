@@ -23,12 +23,42 @@ from .media import compress as media_compress
 _coordinator: CPULimiterCoordinator | None = None
 
 
+def _kill_process_group(pid: int) -> bool:
+    """杀掉 daemon 整个进程组 (启动器 + 应用 + 子进程); 返回是否已经开工.
+
+    进程已消失算成功; 无权限算失败 —— 调用方不能接着报“信号已送达”.
+
+    目标和我们自己同组时 (前台 / 同一 shell 后台起的 daemon) 只能杀它一个:
+    killpg 会把调用者所在的组一起杀掉 (实测把启动 stop 的 shell 也带走了).
+    """
+    try:
+        own_group = _os.getpgid(0)
+        target_group = _os.getpgid(pid)
+        if target_group == own_group:
+            logger.warning('PID %d shares our process group; killing only that process', pid)
+            _os.kill(pid, _signal.SIGKILL)
+            return True
+        _os.killpg(target_group, _signal.SIGKILL)
+    except ProcessLookupError:
+        logger.info('PID %d exited before the kill signal.', pid)
+        return True
+    except PermissionError:
+        logger.warning('Permission denied killing process group of PID %d', pid)
+        print(f'Permission denied killing PID {pid}.')
+        return False
+    return True
+
+
 def coordinator() -> CPULimiterCoordinator:
     """Return the process-wide CPU throttling coordinator, creating it on first use."""
     global _coordinator
     if _coordinator is None:
         _coordinator = CPULimiterCoordinator(default_limit=CONFIG.CPU_LIMIT, auto_mode=True)
         CommandExecutor.coordinator = _coordinator
+        # 长任务脱手前必须有人登记 (同 coordinator 的注入方式): utils/ 不静态依赖 src/
+        from src.tasks import running
+
+        CommandExecutor.task_hooks = running
     return _coordinator
 
 
@@ -247,8 +277,8 @@ def _stop(**kwargs):
     try:
         if force:
             logger.info('Force-stopping daemon PID %d and all child processes...', pid)
-            pgid = _os.getpgid(pid)
-            _os.killpg(pgid, _signal.SIGKILL)
+            if not _kill_process_group(pid):
+                return
         else:
             logger.info('Stopping daemon PID %d gracefully...', pid)
             _os.kill(pid, _signal.SIGTERM)
@@ -266,6 +296,11 @@ def _stop(**kwargs):
 
     logger.info('Stop signal sent to PID %d.', pid)
     print(f'Stop signal sent to PID {pid}.')
+
+    # 不等它退出, 也不杀子进程: 在飞的编码已脱手运行并登记在 running_task 里,
+    # 下一个 daemon 启动时会收养. 旧实现在这里无限等、或宽限期后 SIGKILL,
+    # 两种都会打断正在编码的文件.
+    logger.info('Detached tasks keep running; the next start will adopt them.')
 
 
 from .watcher import WatcherScheduler  # noqa: E402

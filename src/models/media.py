@@ -1,14 +1,14 @@
-from contextlib import contextmanager
 from datetime import datetime
 import logging
-from typing import Generator, Union, Unpack
+from typing import Union, Unpack
 
 from sqlalchemy import Column, DateTime, String
 from sqlalchemy.dialects.sqlite import JSON
 from sqlalchemy.ext.hybrid import hybrid_property
-from sqlalchemy.orm import Session, declarative_base
+from sqlalchemy.orm import declarative_base
 
-from src import db, schemas
+from src import schemas
+from src.models._session import session as model_session
 from src.models._type import MediaParams
 from utils import response
 
@@ -17,20 +17,6 @@ logger = logging.getLogger()
 __all__ = ['Base', 'Media']
 
 Base = declarative_base()
-
-
-@contextmanager
-def _session() -> Generator[Session, None, None]:
-    """The engine's session with this model's metadata attached.
-
-    Engine 现在不 import 具体模型, 所以元数据由模型侧补齐; 放在这里是因为
-    Media 的四个读写方法都需要, 重复四遍只会漂移.
-    """
-    engine = db.DatabaseEngine.engine()
-    if engine.metadata is None:
-        engine.metadata = Base.metadata
-    with engine.get_session() as session:
-        yield session
 
 
 class Media(Base):
@@ -70,7 +56,7 @@ class Media(Base):
 
     @classmethod
     def get(cls, **kwargs: Unpack[MediaParams]):
-        with _session() as session:
+        with model_session(Base.metadata) as session:
             instance = session.query(cls).filter_by(**kwargs).first()
             return instance
 
@@ -79,7 +65,7 @@ class Media(Base):
         md5 = kwargs.get('md5')
         if not md5:
             raise ValueError('md5 is required for get_or_create')
-        with _session() as session:
+        with model_session(Base.metadata) as session:
             instance = session.query(cls).filter_by(md5=md5).first()
             if instance:
                 if instance.state.get('compress') == schemas.StateChoices.finished:
@@ -107,7 +93,7 @@ class Media(Base):
         logger.debug(
             'update_state: key=%s, val=%s (type=%s), current self.state=%s', key, val, type(val).__name__, self.state
         )
-        with _session() as session:
+        with model_session(Base.metadata) as session:
             state: dict = self.state.copy()  # type: ignore
             state[key] = val
             new_state = schemas.State(**state).dump()
@@ -119,7 +105,7 @@ class Media(Base):
             return response.Result(code=0, data={'media': self})
 
     def delete(self):
-        with _session() as session:
+        with model_session(Base.metadata) as session:
             session.delete(self)
             session.commit()
             return response.Result(code=0, data={'media': self})

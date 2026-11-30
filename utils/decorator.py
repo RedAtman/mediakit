@@ -71,7 +71,22 @@ def execute(fn: Callable[..., Any]) -> Callable[..., Any]:
     def wrap(self, *args, **kwargs):
         timeout = kwargs.pop('timeout', None)
         media, command, new_file_path = fn(self, *args, **kwargs)
-        result = CommandExecutor.run(command, getattr(self, 'monitor', None), timeout=timeout)
+        # 任务键取库里已有的 md5: 不额外读文件, 且跨重启稳定 (收养靠它认人).
+        media_md5 = getattr(getattr(media, 'model', None), 'md5', None)
+        if new_file_path and media_md5:
+            # 有产出文件 = 长任务 (压缩/转码/切片): 脱手跑, 这一层负责"怎么投递",
+            # 所以管道/文件的差异不外泄到命令构造方 —— `-progress pipe:1` 仍照写,
+            # 由 CommandExecutor 改写成文件.
+            result = CommandExecutor.run_detached(
+                command,
+                getattr(self, 'monitor', None),
+                key=media_md5,
+                input_path=media.path,
+                output_path=new_file_path,
+                timeout=timeout,
+            )
+        else:
+            result = CommandExecutor.run(command, getattr(self, 'monitor', None), timeout=timeout)
         return {'media': media, 'new_file_path': new_file_path, 'result': result}
 
     return wrap

@@ -8,6 +8,7 @@ import threading
 import time
 from typing import Callable, Optional
 
+from ..process import is_process_alive
 from .sampling import sample_cpu_time
 
 logger = logging.getLogger()
@@ -132,16 +133,6 @@ class ProcessThrottler(threading.Thread):
         """承诺的停顿实际兑现了百分之多少 (无停顿请求记 100)."""
         actual, requested = self.accounting
         return actual / requested * 100.0 if requested > 0 else 100.0
-
-    def _alive(self) -> bool:
-        """进程是否还在 (信号 0 只做错误检查, 不投递)."""
-        try:
-            os.kill(self.pid, 0)
-            return True
-        except ProcessLookupError:
-            return False
-        except PermissionError:
-            return True
 
     def _signal(self, sig: int) -> bool:
         """给目标进程发信号并报告是否送达; 进程消失时标记 zombie."""
@@ -315,7 +306,7 @@ class ProcessThrottler(threading.Thread):
     def _loop_once(self):
         """Single iteration of the throttler control loop."""
         self._cycles += 1
-        if self._cycles % ZOMBIE_CHECK_INTERVAL == 0 and not self._alive():
+        if self._cycles % ZOMBIE_CHECK_INTERVAL == 0 and not is_process_alive(self.pid):
             self.zombie = True
             logger.info('PID %d no longer exists, marking zombie', self.pid)
             return

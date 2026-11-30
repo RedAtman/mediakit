@@ -453,11 +453,10 @@ class TestSignalHelpers(TestCase):
             self.assertFalse(throttler._signal(19))
         self.assertFalse(throttler.zombie)
 
-    def test_alive_treats_permission_error_as_alive(self):
-        from utils.throttle.throttler import ProcessThrottler
+    def test_is_process_alive_treats_permission_error_as_alive(self):
+        from utils.process import is_process_alive
 
-        throttler = ProcessThrottler(pid=9999, target_fn=lambda: 50)
         with mock.patch('os.kill', side_effect=PermissionError):
-            self.assertTrue(throttler._alive())
+            self.assertTrue(is_process_alive(9999))
         with mock.patch('os.kill', side_effect=ProcessLookupError):
-            self.assertFalse(throttler._alive())
+            self.assertFalse(is_process_alive(9999))

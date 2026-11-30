@@ -10,9 +10,11 @@ import logging
 import os
 from pathlib import Path
 
+from utils.process import is_process_alive as is_alive
+
 logger = logging.getLogger()
 
-__all__ = ['PID_DIR_ENV', 'daemon_pid_path', 'read_live_pid']
+__all__ = ['PID_DIR_ENV', 'daemon_pid_path', 'is_alive', 'read_live_pid']
 
 # 容器 / 测试用: 指向别处就不必碰 ~/.mediakit
 PID_DIR_ENV = 'MEDIAKIT_PID_DIR'
@@ -31,10 +33,6 @@ def read_live_pid(pid_path: Path) -> int | None:
         return None
     if pid == os.getpid():
         return None
-    try:
-        os.kill(pid, 0)
-    except ProcessLookupError:
+    if not is_alive(pid):
         return None  # 陈旧 pid 文件
-    except PermissionError:
-        return pid  # 存在但属于别人: 仍然占用
     return pid

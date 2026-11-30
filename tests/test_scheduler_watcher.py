@@ -1177,3 +1177,58 @@ class TestDynamicConfigIntegration(TestCase):
         self.assertIn('/tmp/dir2', s._watched_paths)
         self.assertNotIn('/tmp/dir1', s._path_to_watch)
         self.assertIn('/tmp/dir2', s._path_to_watch)
+
+
+def test_signal_handler_detaches_instead_of_waiting():
+    """SIGTERM 必须立即脱手: 不等在飞批次 (旧实现无限等 -> 进程不退 -> 单实例守卫
+    挡住新版本), 也不杀子进程 (它们在 running_task 里登记过, 由下一个 daemon 收养)."""
+    from src.schedulers.watcher import WatcherScheduler
+
+    scheduler = WatcherScheduler()
+    scheduler._inflight_batch.set()
+    scheduler._hard_exit_allowed = True  # 只有 core() 跑起来的进程才硬退
+
+    with (
+        mock.patch.object(scheduler._inflight_batch, 'wait') as waited,
+        mock.patch.object(WatcherScheduler, '_shutdown_cpu_throttling') as release,
+        mock.patch.object(WatcherScheduler, '_cleanup_pid_file') as cleanup,
+        mock.patch.object(WatcherScheduler, '_exit_now') as exit_now,
+    ):
+        scheduler._signal_handler(signal.SIGTERM, None)
+
+    waited.assert_not_called()
+    assert scheduler._stop_event.is_set()
+    release.assert_called_once()
+    cleanup.assert_called_once()
+    exit_now.assert_called_once()
+
+
+def test_exit_now_bypasses_interpreter_shutdown():
+    """线程池是非 daemon 线程: 正常返回会被 atexit 一直拖到编码结束, 所以必须硬退."""
+    from src.schedulers.watcher import WatcherScheduler
+
+    with (
+        mock.patch('src.schedulers.watcher.os._exit') as hard_exit,
+        mock.patch('src.schedulers.watcher.logging.shutdown'),
+    ):
+        WatcherScheduler._exit_now()
+
+    hard_exit.assert_called_once_with(0)
+
+
+def test_shutdown_cpu_throttling_calls_coordinator_shutdown():
+    from src.schedulers.watcher import WatcherScheduler
+
+    fake = mock.Mock()
+    with mock.patch('src.schedulers.folder.coordinator', return_value=fake):
+        WatcherScheduler._shutdown_cpu_throttling()
+
+    fake.shutdown.assert_called_once()
+
+
+def test_shutdown_cpu_throttling_never_raises():
+    """节流子系统自己的异常不能把关闭路径带崩 —— 那会让 daemon 卡在信号里."""
+    from src.schedulers.watcher import WatcherScheduler
+
+    with mock.patch('src.schedulers.folder.coordinator', side_effect=RuntimeError('boom')):
+        WatcherScheduler._shutdown_cpu_throttling()  # 不抛

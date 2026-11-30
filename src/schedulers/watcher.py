@@ -107,6 +107,9 @@ class WatcherScheduler:
     _config_is_toml: bool = False
     # Video.compress 透传参数 (resolution/fps), 由 core() 按 CLI 覆盖; 默认空 = 全走 CONFIG 兜底
     _compress_opts: dict = {}
+    # 只有真正跑起 core() 的进程才硬退 (见 _exit_now): 线程池是非 daemon 线程,
+    # 正常返回会被 atexit 拖到编码结束. 直接调用 handler 的场景 (测试) 不该被带走.
+    _hard_exit_allowed: bool = False
 
     @staticmethod
     def _normalize_path(path: str) -> str:
@@ -237,13 +240,22 @@ class WatcherScheduler:
         pid_path.unlink(missing_ok=True)
         logger.info('PID file cleaned up: %s', pid_path)
 
-    def _setup_cpu_throttling(self, cpu_limit: int | None):
-        from src.schedulers.folder import coordinator
+    @staticmethod
+    def _cpu_coordinator():
+        """进程内唯一的 CPU 节流协调器 (懒建, 归 folder 所有).
 
+        folder 在模块底部导入 watcher, 所以这两个模块只能函数内互导 —— 把这段
+        导入收在一处, 建/关两条路径复用同一入口.
+        """
+        from src.schedulers.folder import coordinator  # noqa: PLC0415 — 避免循环导入
+
+        return coordinator()
+
+    def _setup_cpu_throttling(self, cpu_limit: int | None):
         if isinstance(cpu_limit, str) and cpu_limit.isdigit():
             cpu_limit = int(cpu_limit)
         # 同上: watch 模式也必须先把协调器建出来, 否则 /tmp/mediakit_cpu_* 没人扫
-        coord = coordinator()
+        coord = self._cpu_coordinator()
         if isinstance(cpu_limit, int) and cpu_limit > 0:
             coord.set_manual_override(cpu_limit)
 
@@ -333,6 +345,26 @@ class WatcherScheduler:
         self.observer.start()
         logger.info('Watching folder: %s (recursive=%s)', path, recursive)
 
+    def _adopt_previous_tasks(self):
+        """接手上一个 daemon 留下的编码: 死的当场结账, 活的重新挂上节流并盯着它.
+
+        这些文件是脱手跑的 (进度写文件, 不依赖管道), 所以 done 之前 daemon 退出并不会
+        打断它们 —— 但没人结账, media 行会永远停在中间状态.
+        """
+        from src.schedulers.folder import coordinator
+        from src.tasks import adoption
+
+        adopted = adoption.adopt_previous_tasks(lambda pid: coordinator().attach(pid))
+        if adopted:
+            logger.info('Adopted %d running task(s) from the previous session', adopted)
+
+    @staticmethod
+    def _running_keys() -> set[str]:
+        """正在跑的输入集合 (二次编码闸门): 一次查询, 而不是每条 media 查一遍."""
+        from src.tasks import running
+
+        return running.live_keys()
+
     def _feed_existing(self, path: str, media_type: str, max_workers: int):
         folder = Folder(path, media_type)
         folder.scan_media()
@@ -340,9 +372,15 @@ class WatcherScheduler:
         result = folder.query(query)
         assert isinstance(result, response.Result)
         if result == 0 and result.data:
+            running_keys = self._running_keys()
             with self._processing_lock:
                 medias = []
                 for m in result.data:
+                    if m.md5 in running_keys:
+                        # 上一个 daemon 留下的同名编码还活着: 再起一个会把同一个输入
+                        # 压两遍, 产出物互相覆盖. 收养线程负责给它结账.
+                        logger.info('Skipping %s: already running under another process', m.path)
+                        continue
                     normalized = self._normalize_path(m.path)
                     if normalized not in self._processing_files:
                         medias.append(m)
@@ -504,15 +542,43 @@ class WatcherScheduler:
             time.sleep(1)
 
     def _signal_handler(self, signum, frame):
-        logger.info(f'Received signal {signum}, shutting down...')
+        """SIGTERM/SIGINT: 脱手退出 —— 不等在飞批次, 也不杀子进程.
+
+        ffmpeg 已经脱手运行 (进度写文件 + `start_new_session`) 并在 running_task 里
+        登记过, 所以本进程退出不再影响它, 下一次启动会收养. 旧实现在这里无限等批次、
+        或宽限期后 SIGKILL, 两种都会打断正在编码的文件.
+        """
+        logger.info(f'Received signal {signum}, detaching and shutting down...')
         self._stop_event.set()
         if self.observer:
             self.observer.stop()
-        if self._inflight_batch.is_set():
-            logger.info('Waiting for in-flight media batch to complete...')
-            self._inflight_batch.wait()
-        if self.task_manager:
-            self.task_manager.stop()
+        # 先解冻: 节流器存在的意义是拖慢子进程, 而它们要活到下一个 daemon 接手
+        self._shutdown_cpu_throttling()
+        self._cleanup_pid_file()
+        if self._hard_exit_allowed:
+            self._exit_now()
+
+    @staticmethod
+    def _exit_now():
+        """不走解释器的 atexit: 线程池是非 daemon 线程, 正常退出会一直等到编码结束.
+
+        这正是 "stop 之后旧 daemon 还赖着 -> 单实例守卫挡住新版本" 的根因.
+        """
+        logging.shutdown()
+        os._exit(0)
+
+    @classmethod
+    def _shutdown_cpu_throttling(cls):
+        """释放 CPU 节流, 让被 SIGSTOP 的子进程能继续跑完/退出.
+
+        之前这里写的是 `self.task_manager.stop()`, 而 `task_manager` 从未被赋值
+        (恒为 None), `TaskManager` 上也没有 `stop()` —— 等于关闭时什么都没做:
+        线程池的非 daemon 线程会把进程钉到编码结束, `stop` 只能等超时后强杀.
+        """
+        try:
+            cls._cpu_coordinator().shutdown()
+        except Exception:  # noqa: BLE001 — 关闭路径不该因为节流子系统再抛一次
+            logger.exception('Failed to shut down CPU throttling')
 
     def _setup_multi_observer(self, paths: list[str], recursive: bool, media_type: str, max_workers: int):
         buffer = DebounceBuffer(
@@ -690,6 +756,8 @@ class WatcherScheduler:
         # ★ 先占位再干长活: pid 文件从这一刻起对 `stop` 和单实例守卫可见.
         # 之前写在 backlog 之后, 于是积压压缩期间 stop 说"没有守护进程"、第二个
         # 实例也照常启动, 两个 daemon 会把同一批文件压进同一个输出目录.
+        self._hard_exit_allowed = True
+        self._adopt_previous_tasks()
         self._write_pid_file()
         try:
             if not no_scan_existing:

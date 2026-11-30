@@ -4,7 +4,7 @@ import os
 import shutil
 from typing import Any
 
-__all__ = ['calculate_md5', 'change_file_extension', 'soft_remove']
+__all__ = ['calculate_md5', 'change_file_extension', 'read_tail', 'soft_remove']
 
 
 # 1 MiB 分块: 整文件 read() 会让扫描期峰值 RSS 等于最大文件尺寸
@@ -47,3 +47,19 @@ if __name__ == '__main__':
     # change_file_extension(folder="samples", old_ext="mp4", ext="avi")
     # soft_remove("samples/zh.mp4")
     print(calculate_md5('README.md'))
+
+
+def read_tail(path: str, limit: int = 4096) -> str:
+    """读文件末尾 limit 字节 (容错: 文件不存在返回空串).
+
+    用途都是"看现场": ffmpeg 的错误现场在 stderr 末尾, 是否跑完的凭据在 progress 末尾.
+    整文件读进来纯属浪费, 媒体日志动辄几十 MB.
+    """
+    try:
+        with open(path, 'rb') as handle:
+            handle.seek(0, os.SEEK_END)
+            size = handle.tell()
+            handle.seek(max(0, size - limit))
+            return handle.read().decode('utf-8', errors='replace')
+    except OSError:
+        return ''

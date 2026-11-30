@@ -6,7 +6,10 @@ import sys
 import threading
 from typing import IO, List, Optional, Sequence, Type, Union
 
-from .process.parser import BaseStdoutParser
+from config import CONFIG
+from utils.file import read_tail
+
+from .process.parser import BaseStdoutParser, FollowingFile
 from .progress import BaseProgress
 
 logger = logging.getLogger()
@@ -15,6 +18,20 @@ MIN_DISK_GB = 1
 
 
 __all__ = ['CommandExecutor']
+
+
+def _progress_to_file(command: List[str], progress_path: str) -> List[str]:
+    """把 `-progress pipe:1` 改写成写文件. 命令构造方仍照旧声明"逻辑目标=管道".
+
+    换掉而不是新增开关: 管道的存在本身就是"daemon 一退编码就死"的根因, 没有理由
+    再保留一条会 EPIPE 的路径.
+    """
+    rewritten = list(command)
+    for index, token in enumerate(rewritten):
+        if token == '-progress' and index + 1 < len(rewritten) and rewritten[index + 1] == 'pipe:1':
+            rewritten[index + 1] = f'file:{progress_path}'
+            break
+    return rewritten
 
 
 class ProgressMonitor:
@@ -40,6 +57,8 @@ class CommandExecutor:
     # Set by src/schedulers/folder.py::coordinator() the first time the task path asks for
     # it; it is also the only thing that scans /tmp/mediakit_cpu_*, so it must always exist.
     coordinator = None
+    # 运行中任务登记器 (src.tasks.running 注入). 没注入就不脱手: 无人登记就无人收养.
+    task_hooks = None
 
     @classmethod
     def run(
@@ -139,6 +158,95 @@ class CommandExecutor:
             finally:
                 if coord:
                     coord.detach(process.pid)
+
+    @staticmethod
+    def task_dir() -> str:
+        """长任务的进度/错误日志目录 (与 db/logs 同在 STATE_DIR 下)."""
+        path = os.path.join(CONFIG.STATE_DIR, 'tasks')
+        os.makedirs(path, exist_ok=True)
+        return path
+
+    @classmethod
+    def run_detached(
+        cls,
+        command: List[str],
+        monitor: Optional[ProgressMonitor],
+        key: str,
+        input_path: str,
+        output_path: str,
+        timeout: Optional[float] = None,
+    ):
+        """跑长任务 (ffmpeg) 而不把它的命脉拴在本进程上.
+
+        与 `execute` 的区别就是三个字: **不建管道**. `-progress` 改成写文件, stderr
+        也落文件, 子进程 `start_new_session=True` 自成会话 —— 于是 daemon 退出/重启
+        不会再以 EPIPE 的形式把编码带死. 进度改从尾部追随那个文件.
+
+        同时把 "谁在写哪个产出物" 登进 running_task: 这是下次启动能收养它的唯一凭据.
+        正常情况下本进程仍会 `wait()` 到结束 (能拿到真实退出码), running_task 在退出时
+        删除; 被收养的情形交给收养路径定案.
+        """
+        hooks = cls.task_hooks
+        # 任务键会拼进文件名: 只接受 32 位十六进制 (媒体 md5). 其它情况 (测试替身、
+        # 未来换了键的形态) 就退回同步路径, 不冒险把文件写到别处.
+        if hooks is None or not (isinstance(key, str) and len(key) == 32 and all(c in '0123456789abcdef' for c in key)):
+            # 没人登记运行中任务 = 之后也没人能收养, 那就别脱手, 走原来的同步路径.
+            # 回落到公开入口 (而不是 execute), 调用方对 run 的替身/包装才照样生效.
+            return cls.run(command, monitor, timeout=timeout)
+
+        CommandExecutor._check_disk_space()
+        task_dir = cls.task_dir()
+        progress_path = os.path.join(task_dir, f'{key}.progress')
+        stderr_path = os.path.join(task_dir, f'{key}.stderr')
+        command = _progress_to_file(command, progress_path)
+        coord = getattr(CommandExecutor, 'coordinator', None)
+        logger.info('Detached task %s: %s', key, ' '.join(command))
+
+        with open(stderr_path, 'wb') as stderr_file:
+            with subprocess.Popen(
+                command, stdout=subprocess.DEVNULL, stderr=stderr_file, start_new_session=True
+            ) as process:
+                try:
+                    hooks.begin(
+                        key=key,
+                        input_path=input_path,
+                        output_path=output_path,
+                        pid=process.pid,
+                        progress_path=progress_path,
+                        stderr_path=stderr_path,
+                    )
+                except Exception:
+                    # 登记不上就别留一个没人管的编码在后台: 杀掉再抛, 让上层按失败处理
+                    process.kill()
+                    process.wait()
+                    raise
+                if coord:
+                    coord.attach(process.pid)
+                try:
+                    if monitor:
+                        follower = FollowingFile(progress_path, lambda: process.poll() is None)
+                        try:
+                            monitor.run(follower)
+                        finally:
+                            follower.close()
+                    process.wait(timeout=timeout)
+                    if process.returncode != 0:
+                        raise subprocess.CalledProcessError(
+                            process.returncode, command, output='', stderr=read_tail(stderr_path)
+                        )
+                    return ''
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    process.wait()
+                    raise TimeoutError(f'Task {key} exceeded timeout of {timeout}s') from None
+                finally:
+                    if coord:
+                        coord.detach(process.pid)
+                    # 只有子进程真的结束了才注销登记: 否则 (例如 monitor 抛异常) 一个
+                    # 还活着的编码会失去登记, 既没人收养, 也会被下一轮扫描当成未处理
+                    # 再压一遍. 留着登记, 收养路径会接手.
+                    if process.poll() is not None:
+                        hooks.forget(key)
 
     @staticmethod
     def pipe_execute(command: Union[List[str], str]):
