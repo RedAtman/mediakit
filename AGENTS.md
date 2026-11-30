@@ -129,6 +129,32 @@ live only in a 975-line implementation plan; keep them here instead.
 | pid file | `~/.mediakit/daemon.pid` (`MEDIAKIT_PID_DIR` overrides the dir) | **written before the startup backlog drain** (see NOTES), removed on exit only if it still holds our pid, read by `mediakit stop` and by the single-instance guard |
 | FSEvents emitter | one per watched path: ~33 KB (thread stack) plus one kernel stream | 224 paths ≈ 8 MB, 227 threads, ~2100 fds — measured, not estimated. Scheduling costs ~95 ms per stream and cannot be parallelised (macOS serialises stream creation): 224 paths ≈ 23 s before the daemon is fully watching. De-dupe/normalize the list (`src/file/paths.py`); treat a 4-digit path count as a bug |
 
+## CPU BUDGET: THREE CEILINGS
+
+`ProcessThrottler` can only take CPU **away**. When "the budget does nothing" (or `touch /tmp/mediakit_cpu_550`
+changes nothing), the budget is not the binding ceiling. Check these three in order **before** touching
+`utils/throttle/` — in 2026-11 this cost a dozen rounds of real-but-irrelevant throttle fixes.
+
+| Ceiling | How to see it | Measured on the dev machine |
+| --- | --- | --- |
+| **launchd QoS class** (`ProcessType` in the installed plist) | `ps -o pri= -p <ffmpeg>`: 4 = background, 20 = standard, 31 = user-interactive | `Background` capped the whole job tree at ~0.24 core per encode. Same command, same input, same concurrency: normal QoS 585-593% vs `taskpolicy -b` 72% → **8.1x**. `Standard` took one encode from 24% to 554% |
+| **Budget** (`[watch] cpu_limit` → `-c` → `CONFIG.CPU_LIMIT`, default 200) | the `target=N%` log line; it is `total / active_count` | default 200 = the whole machine may use 2 cores; with 3 workers each got ~67% |
+| **Concurrency** (`--max_workers`) | `pgrep -f 'ffmpeg .* -i ' \| wc -l` | 1 worker took 554%, 2 workers took 821% total (449 + 372): total throughput rises, per-file latency worsens |
+
+A `not binding` verdict in the log means the measured rate is below the budget, i.e. one of the other two
+ceilings is in charge.
+
+Diagnostics worth reusing (each one saved a wrong conclusion):
+
+- `window_avg` is the **run-phase** rate — samples are only taken while the process runs. The delivered rate
+  includes stopped time, so comparing the two numbers "discovers" a phantom 1.2x inflation (and a rewrite of the
+  controller on that basis is a regression: it worsens the reachable low-target floor). Compare against a long-run
+  `ps -o cputime` delta instead, over >= 45s because duty-cycle stops run 1-30s.
+- `ps -o %cpu` is a lifetime average and misleads; use cputime deltas.
+- `nice` is not the knob: `nice -n 19` and `nice -n 0` busy loops both measured 446%.
+- QoS is inherited at `exec`, so a plist change only reaches **new** children; running encodes keep the old class
+  until they exit (`stop --force` if you want them restarted now).
+
 ## COMMANDS
 
 ```bash
