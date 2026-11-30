@@ -74,6 +74,6 @@
     <string>/Users/nut/Dropbox/dev/redatman/mediakit/logs/launchd.err</string>
 
     <key>ProcessType</key>
-    <string>Background</string>
+    <string>Standard</string>
 </dict>
 </plist>
