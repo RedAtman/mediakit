@@ -53,3 +53,59 @@ class TestMediaStateProgress(TestCase):
         progress.current = 1
 
         self.assertEqual(model.update_state.call_count, 1)
+
+
+class TestProgressWriteResilience(TestCase):
+    """写库失败不能杀死进度读取线程, 而且必须可见.
+
+    实测事故: 2026-12-01 00:40 磁盘写满 -> sqlite "unable to open database file"
+    从 update_state 抛出 -> 穿透 monitor.run -> 读取线程当场死掉 -> 所有在跑的编码
+    进度冻结 9.5 小时, 而日志里只有一次 traceback (之后文件日志也因 ENOSPC 停摆).
+    """
+
+    def test_write_failure_does_not_propagate(self):
+        from sqlalchemy.exc import OperationalError
+
+        from src.progress import MediaStateProgress
+
+        model = mock.MagicMock()
+        model.update_state.side_effect = OperationalError('stmt', {}, Exception('unable to open database file'))
+        progress = MediaStateProgress(total=100, model=model)
+
+        progress.current = 50  # 不应抛
+
+        self.assertEqual(model.update_state.call_count, 1)
+
+    def test_repeated_failures_warn_once_and_recover(self):
+        from sqlalchemy.exc import OperationalError
+
+        from src import progress as progress_module
+        from src.progress import MediaStateProgress
+
+        progress_module._failure_count = 0
+        progress_module._last_failure_warn_at = -1e9
+        err = OperationalError('stmt', {}, Exception('unable to open database file'))
+        model = mock.MagicMock()
+        model.update_state.side_effect = [err, err, err, None]
+        p = MediaStateProgress(total=100, model=model)
+        clock = [0.0]
+
+        with (
+            mock.patch('src.progress.time.monotonic', side_effect=lambda: clock[0]),
+            mock.patch.object(MediaStateProgress, 'EMIT_INTERVAL', 0.0),
+        ):
+            with self.assertLogs(level='WARNING') as logs:
+                p.current = 10  # 失败 #1 -> 告警 (距上次 -inf)
+                clock[0] = 30.0
+                p.current = 20  # 失败 #2 -> 30s 内, 不告警
+                clock[0] = 40.0
+                p.current = 30  # 失败 #3 -> 不告警
+                clock[0] = 100.0
+                p.current = 40  # 成功
+
+        warnings = [line for line in logs.output if 'Storage not writable' in line]
+        self.assertEqual(len(warnings), 1, f'应当只告警一次, 实际 {warnings}')
+        self.assertIn('encoding continues', warnings[0])
+        # SQLAlchemy 的错误串本身是三行 (摘要 + [SQL: ...] + 文档链接); 告警必须压成一行,
+        # 否则一条运维告警淹没日志也难 grep.
+        self.assertNotIn('\n', warnings[0].strip(), f'告警不应跨行: {warnings[0]!r}')

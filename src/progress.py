@@ -6,12 +6,39 @@ depend on src.models. Same reason base/media.py keeps the two apart when it buil
 progress_list (TqdmProgress from utils, this from src).
 """
 
+import logging
 import time
 
+from sqlalchemy.exc import SQLAlchemyError
+
 from src.models import Media
+from utils.logger.text import one_line
 from utils.progress import BaseProgress
 
+logger = logging.getLogger()
+
 __all__ = ['MediaStateProgress']
+
+# 写库失败 (磁盘满 / DB 打不开) 会持续发生: 每条都打会淹没日志, 不打就完全不可见.
+# 限流到每 60 秒一条, 并带上累计次数 —— 这条 WARNING 在默认 LOG_LEVEL=WARNING 下可见.
+_FAILURE_WARN_INTERVAL = 60.0
+_failure_count = 0
+_last_failure_warn_at = -1e9
+
+
+def _report_write_failure(err: BaseException) -> None:
+    global _failure_count, _last_failure_warn_at
+    _failure_count += 1
+    now = time.monotonic()
+    if now - _last_failure_warn_at < _FAILURE_WARN_INTERVAL:
+        return
+    _last_failure_warn_at = now
+    logger.warning(
+        'Storage not writable (%d failure(s) since last report): %s; progress updates paused, encoding continues',
+        _failure_count,
+        one_line(err),
+    )
+    _failure_count = 0
 
 
 class MediaStateProgress(BaseProgress):
@@ -43,4 +70,9 @@ class MediaStateProgress(BaseProgress):
         # percent = 当前帧 / 源帧数; 而 compress 会强制 -r 24, 低帧率源(如 10fps 延时)
         # 的输出帧数会超过分母, 算出 >1 的比值. 这里夹到 [0,1] 而不是让
         # State.compress (ge=-2, le=2) 抛 ValidationError 把整次压缩弄挂.
-        self.model.update_state('compress', min(self.percent, 1.0))
+        try:
+            self.model.update_state('compress', min(self.percent, 1.0))
+        except (SQLAlchemyError, OSError) as err:
+            # 磁盘满 / DB 打不开: 让读取循环继续跑, 下一次写入成功时进度自然续上.
+            # 抛出去会穿透 monitor.run 杀死读取线程 —— 实测冻结 9.5 小时且不可见.
+            _report_write_failure(err)
