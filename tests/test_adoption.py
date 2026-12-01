@@ -238,3 +238,56 @@ def test_monitor_for_adopted_does_not_hash_the_whole_input(monkeypatch):
         monitor = scheduler._monitor_for_adopted(task)
 
     assert monitor is not None, '应当能直接建出进度管道 (不经过 BaseMedia)'
+
+
+class MonitorCrashDuringAdoptionTest(unittest.TestCase):
+    """收养线程的进度读取崩了要继续盯着进程, 而不是消失."""
+
+    def test_watch_falls_back_to_liveness_polling(self):
+        from src.tasks import adoption
+
+        task = mock.Mock(key='a' * 32, input_path='/tmp/in.mp4', progress_path='/tmp/p.log')
+        bad_monitor = mock.Mock()
+        bad_monitor.run.side_effect = RuntimeError('update_state exploded')
+        settled = []
+        alive = {'n': 2}
+
+        def fake_is_same_process(_task):
+            alive['n'] -= 1
+            return alive['n'] > 0
+
+        with (
+            mock.patch('src.tasks.adoption.settle', side_effect=lambda t, ok: settled.append((t.key, ok))),
+            mock.patch('src.tasks.adoption.running.is_same_process', side_effect=fake_is_same_process),
+            mock.patch('src.tasks.adoption.running.progress_finished', return_value=False),
+            mock.patch('src.tasks.adoption._ALIVE_POLL_SECONDS', 0.0),
+            mock.patch('src.tasks.adoption.FollowingFile') as follower_cls,
+        ):
+            follower_cls.return_value.readline.return_value = ''
+            adoption._watch(task, lambda _t: bad_monitor)
+
+        self.assertEqual(settled, [(task.key, False)], '崩溃后仍必须结账')
+
+
+class SettleUnderStorageFailureTest(unittest.TestCase):
+    """存储不可写时结账失败, 但登记必须保留 (否则这次结账彻底丢了)."""
+
+    def test_settle_keeps_the_registration_when_the_db_is_unwritable(self):
+        from sqlalchemy.exc import OperationalError
+
+        from src.tasks import adoption
+
+        task = mock.Mock(key='c' * 32, input_path='/tmp/in.mp4')
+        err = OperationalError('stmt', {}, Exception('unable to open database file'))
+
+        with (
+            mock.patch('src.tasks.adoption.session', side_effect=err),
+            mock.patch('src.tasks.adoption.running.forget') as forget,
+            mock.patch('src.tasks.adoption.file.soft_remove') as soft_remove,
+            self.assertLogs(level='WARNING') as logs,
+        ):
+            adoption.settle(task, ok=True)  # 不应抛
+
+        forget.assert_not_called()
+        soft_remove.assert_not_called()
+        self.assertTrue(any('keeping the registration' in line for line in logs.output))

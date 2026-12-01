@@ -14,11 +14,14 @@ import logging
 import threading
 import time
 
+from sqlalchemy.exc import SQLAlchemyError
+
 from src.models._session import session
 from src.models.media import Base, Media
 from src.schemas import StateChoices
 from src.tasks import running
 from utils import file
+from utils.logger.text import one_line
 from utils.process.parser import FollowingFile
 
 logger = logging.getLogger()
@@ -30,24 +33,38 @@ _ALIVE_POLL_SECONDS = 2.0
 
 
 def settle(task, ok: bool):
-    """把一个已结束的长任务写回 media 行, 然后清掉登记."""
+    """把一个已结束的长任务写回 media 行, 然后清掉登记.
+
+    存储不可写时**不删登记**: 否则这次结账既没写进库里, 又失去了"该结账"的唯一凭据,
+    下一个 daemon 也不会再处理它 (实测磁盘满时会这样静默丢账).
+    """
     media = None
-    with session(Base.metadata) as s:
-        media = s.query(Media).filter(Media.md5 == task.key).first()
-        if media is not None:
-            # update_state 自己开 session: 先把这边摘掉, 否则 SQLAlchemy 报
-            # "already attached to session"
-            s.expunge(media)
-    if media is None:
-        logger.warning('Adopted task %s has no media row; dropping it', task.key)
-    else:
-        media.update_state('compress', StateChoices.finished if ok else StateChoices.failed)
+    try:
+        with session(Base.metadata) as s:
+            media = s.query(Media).filter(Media.md5 == task.key).first()
+            if media is not None:
+                # update_state 自己开 session: 先把这边摘掉, 否则 SQLAlchemy 报
+                # "already attached to session"
+                s.expunge(media)
+        if media is None:
+            logger.warning('Adopted task %s has no media row; dropping it', task.key)
+        else:
+            media.update_state('compress', StateChoices.finished if ok else StateChoices.failed)
+    except (SQLAlchemyError, OSError) as err:
+        logger.warning(
+            'Cannot settle task %s (%s); keeping the registration for the next start', task.key, one_line(err)
+        )
+        return
+
     if ok:
         try:
             file.soft_remove(task.input_path)
         except OSError as err:
             logger.warning('soft_remove(%s) failed: %s', task.input_path, err)
-    running.forget(task.key)
+    try:
+        running.forget(task.key)
+    except (SQLAlchemyError, OSError) as err:
+        logger.warning('Cannot clear the registration of task %s (%s)', task.key, one_line(err))
     logger.info('Settled adopted task %s: %s', task.key, 'finished' if ok else 'failed (will retry)')
 
 
@@ -92,6 +109,14 @@ def _watch(task, monitor_for) -> None:
         follower = FollowingFile(task.progress_path, probe)
         try:
             monitor.run(follower)
+        except Exception:  # noqa: BLE001 — 进度坏了也不能让收养线程消失
+            # 典型: 磁盘满 -> update_state 抛错. 线程一死就再没有人给它结账,
+            # 而编码还在跑 (实测这样冻了 9.5 小时). 退化成只看存活.
+            logger.exception(
+                'Progress monitoring failed for adopted task %s; falling back to liveness polling', task.key
+            )
+            while probe():
+                time.sleep(_ALIVE_POLL_SECONDS)
         finally:
             follower.close()
     settle(task, running.progress_finished(task))
