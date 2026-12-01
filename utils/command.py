@@ -8,6 +8,7 @@ from typing import IO, List, Optional, Sequence, Type, Union
 
 from config import CONFIG
 from utils.file import read_tail
+from utils.logger.text import one_line
 
 from .process.parser import BaseStdoutParser, FollowingFile
 from .progress import BaseProgress
@@ -227,6 +228,13 @@ class CommandExecutor:
                         follower = FollowingFile(progress_path, lambda: process.poll() is None)
                         try:
                             monitor.run(follower)
+                        except Exception:  # noqa: BLE001 — 进度坏了也不能把任务带崩
+                            # 典型: 磁盘满 -> update_state 抛错 -> 穿透到这里的读取循环.
+                            # 本进程仍是父进程, wait() 照样能拿到真实退出码, 所以只需
+                            # 放弃"读进度", 继续等进程结束.
+                            logger.exception(
+                                'Progress monitoring failed for task %s; waiting for the process anyway', key
+                            )
                         finally:
                             follower.close()
                     process.wait(timeout=timeout)
@@ -246,7 +254,17 @@ class CommandExecutor:
                     # 还活着的编码会失去登记, 既没人收养, 也会被下一轮扫描当成未处理
                     # 再压一遍. 留着登记, 收养路径会接手.
                     if process.poll() is not None:
-                        hooks.forget(key)
+                        try:
+                            hooks.forget(key)
+                        except Exception as err:  # noqa: BLE001 — 清理失败不得覆盖任务结果
+                            # 存储不可写: 保留登记让下次启动结账, 而不是从 finally 里
+                            # 抛出把已完成的任务也判成失败 (与 adoption.settle 同口径).
+                            # 这里故意不认具体异常类型: utils 不该知道 src 用 SQLAlchemy.
+                            logger.warning(
+                                'Cannot clear the registration of task %s (%s); keeping it for the next start',
+                                key,
+                                one_line(err),
+                            )
 
     @staticmethod
     def pipe_execute(command: Union[List[str], str]):

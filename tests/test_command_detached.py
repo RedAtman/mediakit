@@ -95,22 +95,8 @@ class DetachedJournalTest(unittest.TestCase):
     def tearDown(self):
         CommandExecutor.task_hooks = None
 
-    def test_keeps_the_row_when_the_monitor_crashes_but_the_child_lives(self):
-        """monitor 抛异常时子进程可能还在跑: 注销登记会让它既无人收养又被二次编码."""
-        hooks = mock.Mock()
-        CommandExecutor.task_hooks = hooks
-        monitor = mock.Mock()
-        monitor.run.side_effect = RuntimeError('parser exploded')
-
-        with (
-            mock.patch.object(CommandExecutor, 'task_dir', side_effect=tempfile.mkdtemp),
-            mock.patch('utils.command.read_tail', return_value=''),
-        ):
-            with self.assertRaises(RuntimeError):
-                CommandExecutor.run_detached(['/bin/sh', '-c', 'sleep 5'], monitor, self.KEY, '/tmp/i', '/tmp/o')
-
-        hooks.begin.assert_called_once()
-        hooks.forget.assert_not_called()
+    # monitor 崩掉现在不再抛错 (见 MonitorFailureFallbackTest): 进程仍被 wait() 到结束,
+    # 所以"子进程还活着却没人管"这条路径已经不存在了.
 
     def test_kills_the_child_when_registration_fails(self):
         """登记失败还留着进程 = 一个没人收养、又会被二次编码的孤儿."""
@@ -153,3 +139,53 @@ class FollowingFileTest(unittest.TestCase):
             os.unlink(tmp.name)
 
         self.assertEqual(lines, ['frame=1\n', 'frame=2\n'])
+
+
+class MonitorFailureFallbackTest(unittest.TestCase):
+    """进度读取崩了也不能把任务/线程带死 (磁盘满就是这样冻了 9.5 小时)."""
+
+    KEY = 'f' * 32
+
+    def setUp(self):
+        CommandExecutor.coordinator = None
+
+    def tearDown(self):
+        CommandExecutor.task_hooks = None
+
+    def test_run_detached_survives_a_monitor_crash(self):
+        hooks = mock.Mock()
+        CommandExecutor.task_hooks = hooks
+        monitor = mock.Mock()
+        monitor.run.side_effect = RuntimeError('update_state exploded')
+
+        with mock.patch.object(CommandExecutor, 'task_dir', side_effect=tempfile.mkdtemp):
+            result = CommandExecutor.run_detached(['/bin/sh', '-c', 'true'], monitor, self.KEY, '/tmp/i', '/tmp/o')
+
+        self.assertEqual(result, '')
+        hooks.forget.assert_called_once_with(self.KEY)
+
+
+class ForgetFailureTest(unittest.TestCase):
+    """注销登记失败 (存储不可写) 不能从 finally 抛出: 那会覆盖原始异常,
+    并把一个已经完成的编码判成失败."""
+
+    KEY = 'e' * 32
+
+    def setUp(self):
+        CommandExecutor.coordinator = None
+
+    def tearDown(self):
+        CommandExecutor.task_hooks = None
+
+    def test_forget_failure_is_swallowed_and_keeps_the_row(self):
+        from sqlalchemy.exc import OperationalError
+
+        hooks = mock.Mock()
+        hooks.forget.side_effect = OperationalError('stmt', {}, Exception('unable to open database file'))
+        CommandExecutor.task_hooks = hooks
+
+        with mock.patch.object(CommandExecutor, 'task_dir', side_effect=tempfile.mkdtemp):
+            result = CommandExecutor.run_detached(['/bin/sh', '-c', 'true'], None, self.KEY, '/tmp/i', '/tmp/o')
+
+        self.assertEqual(result, '', '任务本身应当正常返回 (returncode 0)')
+        hooks.forget.assert_called_once_with(self.KEY)
