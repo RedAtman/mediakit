@@ -62,7 +62,7 @@ LOG_CONFIG = {
             # Default is stderr
             # 'stream': 'ext://sys.stdout',
             # 'class': 'logging.StreamHandler',
-            'class': 'logging.handlers.TimedRotatingFileHandler',
+            'class': 'utils.logger.handlers.SafeTimedRotatingFileHandler',
             'filename': f'{LOG_DIR}/default.log',
             'when': 'midnight',
             # "interval": 1,
@@ -80,7 +80,7 @@ LOG_CONFIG = {
             # Default is stderr
             # 'stream': 'ext://sys.stdout',
             # 'class': 'logging.StreamHandler',
-            'class': 'logging.handlers.TimedRotatingFileHandler',
+            'class': 'utils.logger.handlers.SafeTimedRotatingFileHandler',
             'filename': f'{LOG_DIR}/info.log',
             'when': 'midnight',
             # "interval": 1,
@@ -99,7 +99,7 @@ LOG_CONFIG = {
             # Default is stderr
             # 'stream': 'ext://sys.stdout',
             # 'class': 'logging.StreamHandler',
-            'class': 'logging.handlers.TimedRotatingFileHandler',
+            'class': 'utils.logger.handlers.SafeTimedRotatingFileHandler',
             'filename': f'{LOG_DIR}/warning.log',
             'when': 'midnight',
             # "interval": 1,
@@ -118,7 +118,7 @@ LOG_CONFIG = {
             # Default is stderr
             # 'stream': 'ext://sys.stdout',
             # 'class': 'logging.StreamHandler',
-            'class': 'logging.handlers.TimedRotatingFileHandler',
+            'class': 'utils.logger.handlers.SafeTimedRotatingFileHandler',
             'filename': f'{LOG_DIR}/error.log',
             'when': 'midnight',
             # "interval": 1,
@@ -138,7 +138,7 @@ LOG_CONFIG = {
             # Default is stderr
             # 'stream': 'ext://sys.stdout',
             # 'class': 'logging.StreamHandler',
-            'class': 'logging.handlers.TimedRotatingFileHandler',
+            'class': 'utils.logger.handlers.SafeTimedRotatingFileHandler',
             'filename': f'{LOG_DIR}/critical.log',
             'when': 'midnight',
             # "interval": 1,

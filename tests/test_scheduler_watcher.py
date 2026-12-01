@@ -1232,3 +1232,37 @@ def test_shutdown_cpu_throttling_never_raises():
 
     with mock.patch('src.schedulers.folder.coordinator', side_effect=RuntimeError('boom')):
         WatcherScheduler._shutdown_cpu_throttling()  # 不抛
+
+
+def test_replacing_the_observer_stops_the_old_one():
+    """换 observer 必须先回收旧的: 否则 emitter 线程/kqueue/目录 fd 永久泄漏,
+    而且旧 observer 还在派发同一批事件 (同一文件被重复入队)."""
+    from src.schedulers import watcher as watcher_module
+    from src.schedulers.watcher import WatcherScheduler
+
+    created = []
+
+    class FakeObserver:
+        def __init__(self):
+            self.stop = mock.Mock()
+            self.join = mock.Mock()
+            self.start = mock.Mock()
+            self.schedule = mock.Mock(return_value=object())
+            created.append(self)
+
+    scheduler = WatcherScheduler()
+    with (
+        mock.patch.object(watcher_module, 'Observer', FakeObserver),
+        mock.patch.object(watcher_module, 'DebounceBuffer'),
+        mock.patch.object(watcher_module, 'FileStabilityTracker'),
+        mock.patch.object(watcher_module, '_WatchEventHandler'),
+        mock.patch.object(watcher_module, '_include_categories', return_value=set()),
+    ):
+        scheduler._setup_multi_observer(['/tmp/a'], False, 'video', 1)
+        scheduler._setup_multi_observer(['/tmp/b'], False, 'video', 1)
+
+    assert len(created) == 2
+    created[0].stop.assert_called_once()
+    created[0].join.assert_called_once_with(timeout=5)
+    created[1].stop.assert_not_called()
+    assert scheduler.observer is created[1]

@@ -337,6 +337,26 @@ class WatcherScheduler:
             finally:
                 self._inflight_batch.clear()
 
+    def _retire_observer(self):
+        """换新 observer 之前必须先停掉旧的.
+
+        不 stop 的话它的 emitter 线程 / kqueue / 目录 fd 会永久留着 (每次热重载漏一份),
+        而且它仍在派发同一批事件 —— 同一个文件会被重复入队.
+
+        只能在主循环里调用 (core() 或 _check_config_file_changes): join() 若发生在
+        observer 自己的 emitter 线程上会自等.
+        """
+        old = self.observer
+        if old is None:
+            return
+        try:
+            old.stop()
+            old.join(timeout=5)
+        except Exception:  # noqa: BLE001 — 回收失败也不该阻止新 watcher 起来
+            logger.exception('Failed to stop the previous observer')
+        finally:
+            self.observer = None
+
     def _setup_observer(self, path: str, recursive: bool, media_type: str, max_workers: int):
         buffer = DebounceBuffer(
             calm_period=5.0,
@@ -351,7 +371,9 @@ class WatcherScheduler:
         )
         self._handler = handler
 
+        self._retire_observer()
         self.observer = Observer()
+        self._path_to_watch.clear()  # 与 _setup_multi_observer 对称: 不留下指向旧 observer 的句柄
         watch = self.observer.schedule(handler, path, recursive=recursive)
         self._path_to_watch[path] = watch
         self.observer.start()
@@ -643,6 +665,7 @@ class WatcherScheduler:
 
         # New Observer + clear stale state so the dict matches what this Observer
         # actually schedules (callers may pass a subset when adding late paths).
+        self._retire_observer()
         self.observer = Observer()
         self._path_to_watch.clear()
         for path in paths:

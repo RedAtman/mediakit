@@ -25,6 +25,9 @@ hiddenimports = [
     'utils.logger.lexers',
     'utils.logger.formatters',
     'utils.logger.filters',
+    # dictConfig 的 'utils.logger.handlers.SafeTimedRotatingFileHandler' 是点分名字,
+    # 静态分析看不见 (轮转失败不能丢日志, 见 utils/logger/handlers.py)
+    'utils.logger.handlers',
     # src/__init__.py: import_module('src.signals')
     'src.signals',
     # base.video/base.audio used to be listed here because folder.py resolved them
