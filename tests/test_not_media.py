@@ -136,3 +136,33 @@ def test_mark_compress_outcome_still_marks_failed_for_real_failures():
     mark_compress_outcome(result)
 
     media.model.update_state.assert_called_once_with('compress', StateChoices.failed)
+
+
+def test_finished_keeps_the_source_when_the_state_write_fails():
+    """状态没写进去时不能 soft_remove.
+
+    否则源文件消失、行还停在中间值, 之后既查不到文件也无法重试 ——
+    2026-12-08 就是这样留下两条僵尸行的.
+    """
+    from src.schedulers.callbacks import mark_compress_outcome
+
+    media = mock.MagicMock()
+    media.model.update_state.side_effect = RuntimeError('DetachedInstanceError')
+
+    class _Succeeded:
+        data = {'media': media}
+
+        def __eq__(self, other):
+            return other == 0
+
+    with (
+        mock.patch('src.schedulers.callbacks.file.soft_remove') as soft_remove,
+        mock.patch('src.schedulers.callbacks.logger') as logger,
+    ):
+        mark_compress_outcome(_Succeeded())
+
+    soft_remove.assert_not_called()
+    # SQLAlchemy 的错误串是三行; 这条告警必须压成一行, 否则难 grep
+    rendered = logger.error.call_args[0][0] % tuple(logger.error.call_args[0][1:])
+    assert 'update_state(finished)' in rendered, rendered
+    assert '\n' not in rendered, f'告警不应跨行: {rendered!r}'
