@@ -10,6 +10,7 @@ from typing import Callable
 
 from watchdog.events import FileSystemEventHandler
 from watchdog.observers import Observer
+from watchdog.observers.polling import PollingObserver
 
 from config import CONFIG
 from folder import Folder, make_media
@@ -26,6 +27,11 @@ from .media import COMPRESS_OPTS
 from .media import compress as media_compress
 
 logger = logging.getLogger()
+
+# 流没起来的目录改用轮询: 5s 与 DebounceBuffer 的 calm_period 对齐, 代价是每个这样的
+# 目录一个轮询线程 + 每 5s 一次全树快照. 被轮询的通常只有 1-2 个 (实测 233 里 2 个),
+# 而一个静默不被监视的目录代价更大.
+POLLING_FALLBACK_SECONDS = 5.0
 
 
 def _include_categories(media_type: str) -> list[str]:
@@ -133,6 +139,11 @@ class WatcherScheduler:
     def __init__(self):
         self._stop_event = threading.Event()
         self.observer: Observer | None = None
+        # FSEvents 流创建失败时的兜底 observer (见 _recover_unwatched)
+        self.fallback_observer: PollingObserver | None = None
+        # 哪些目录的 watch 挂在兜底 observer 上 (path -> recursive): 卸载/重建时靠它选对
+        # observer, 也靠它知道要重建哪些目录
+        self._fallback_paths: dict[str, bool] = {}
         self.task_manager = None
         self._inflight_batch = threading.Event()
         self._flush_lock = threading.Lock()
@@ -347,6 +358,16 @@ class WatcherScheduler:
         observer 自己的 emitter 线程上会自等.
         """
         old = self.observer
+        # 兑底 observer 也要停: 它里面是流没起来的那些目录, 不停就会和旧的 emitter 一样
+        # 留着线程 / fd, 而且热重载之后同一批目录会被重复入队
+        fallback, self.fallback_observer = self.fallback_observer, None
+        self._fallback_paths.clear()
+        if fallback is not None:
+            try:
+                fallback.stop()
+                fallback.join(timeout=5)
+            except Exception:  # noqa: BLE001 — 回收失败也不该阻止新 watcher 起来
+                logger.exception('Failed to stop the fallback observer')
         if old is None:
             return
         try:
@@ -377,6 +398,7 @@ class WatcherScheduler:
         watch = self.observer.schedule(handler, path, recursive=recursive)
         self._path_to_watch[path] = watch
         self.observer.start()
+        self._recover_unwatched(handler)
         logger.info('Watching folder: %s (recursive=%s)', path, recursive)
 
     def _adopt_previous_tasks(self):
@@ -578,8 +600,7 @@ class WatcherScheduler:
 
         for path in to_remove:
             if path in self._path_to_watch:
-                watch = self._path_to_watch.pop(path)
-                self.observer.unschedule(watch)
+                self._unschedule(path)
                 self._watched_paths.discard(path)
                 logger.info('Stopped watching (removed from config): %s', path)
 
@@ -596,6 +617,10 @@ class WatcherScheduler:
                 path, _processing_media_type(self._resolver.media_type_for(path, self._media_type)), self._max_workers
             )
 
+        if to_add:
+            # 新增的目录同样会遇上"流建不起来" (同样不会抛错), 不在启动路径上也要检查
+            self._recover_unwatched(self._handler)
+
         self._config_mtime = current_mtime
         self._folders_mtime = folders_mtime
 
@@ -604,6 +629,14 @@ class WatcherScheduler:
             if self.observer and not self.observer.is_alive():
                 logger.warning('Observer died, restarting...')
                 self.observer.start()
+            if self.fallback_observer and not self.fallback_observer.is_alive():
+                # 它现在是那几个目录的唯一监视者, 静默死掉 = 它们又回到没人看的状态
+                logger.warning('Polling fallback observer died, rebuilding %d folder(s)', len(self._fallback_paths))
+                self._rebuild_fallback(self._handler)
+            elif self.fallback_observer:
+                # 调度线程活着不等于每个目录都在被轮询: PollingEmitter 会因一次快照
+                # OSError 自己 stop(), observer 看上去仍然健康
+                self._recover_pollers(self._handler)
             now = time.time()
             if now - self._last_config_check >= self._config_poll_interval:
                 self._check_config_file_changes()
@@ -621,6 +654,8 @@ class WatcherScheduler:
         self._stop_event.set()
         if self.observer:
             self.observer.stop()
+        if self.fallback_observer:
+            self.fallback_observer.stop()
         # 先解冻: 节流器存在的意义是拖慢子进程, 而它们要活到下一个 daemon 接手
         self._shutdown_cpu_throttling()
         self._cleanup_pid_file()
@@ -673,7 +708,168 @@ class WatcherScheduler:
             watch = self.observer.schedule(handler, path, recursive=path_recursive)
             self._path_to_watch[path] = watch
         self.observer.start()
+        self._recover_unwatched(handler)
         logger.info('Watching %d folders (recursive default=%s)', len(paths), recursive)
+
+    # FSEvents 每个目录一条流, 启动时批量创建偶尔会失败 (实测 233 个里死了 2 个):
+    # watchdog 只打一句 "Cannot start fsevents stream" 而**不带路径**, 也没人重试, 那几个
+    # 目录到下次重启前都静默不被监视. 线程刚起时 is_alive() 还是 True, 所以必须等
+    # 创建落定后再看.
+    _EMITTER_SETTLE_SECONDS = 2.0
+
+    def _emitter_map(self, observer):
+        """watchdog 的私有 emitter 映射 (watch -> emitter); 拿不到时返回 None.
+
+        版本变化或测试里的假 observer 都可能没有这个结构: 那样就退回来原来的行为,
+        不能因为一个覆盖率保障把启动带崩.
+        """
+        emitters = getattr(observer, '_emitter_for_watch', None)
+        return emitters if isinstance(emitters, dict) else None
+
+    def _dropped_watches(self) -> dict[str, bool]:
+        """归我们管、且 FSEvents 流已经死掉的目录 -> recursive."""
+        emitters = self._emitter_map(self.observer)
+        if emitters is None:
+            return {}
+        # 死掉的 watch 会一直留在 watchdog 的内部映射里. 不过滤的话: 已交给兜底的目录
+        # 会被反复重新调度 (轮询 watch 还会被拔掉再插上), 而从配置里删掉的目录会被
+        # 重新挂回轮询——然后因为 _watched_paths 里没有它, 再也删不掉.
+        return {
+            watch.path: watch.is_recursive
+            for watch, emitter in emitters.items()
+            if not emitter.is_alive() and watch.path in self._path_to_watch and watch.path not in self._fallback_paths
+        }
+
+    def _unschedule(self, path: str) -> None:
+        """摘掉一个目录的 watch.
+
+        恢复逻辑会把流没起来的目录挂到兜底 observer 上, 所以 _path_to_watch 里的
+        watch 不再全属 self.observer. 对错的 observer 调 unschedule() 的代价是:
+        要么静默不生效 (目录被"移除"了却还在监视), 要么 watchdog 抛 KeyError
+        把事件循环带走.
+        """
+        watch = self._path_to_watch.pop(path, None)
+        on_fallback = self._fallback_paths.pop(path, None) is not None
+        if watch is None:
+            return
+        owners = (self.fallback_observer, self.observer) if on_fallback else (self.observer, self.fallback_observer)
+        for owner in owners:
+            if owner is None:
+                continue
+            try:
+                owner.unschedule(watch)
+                return
+            except KeyError:
+                continue
+        # 两个 observer 都不认这个 watch: 不能静默——调用方接着会打 "Stopped watching"
+        logger.warning('watch for %s was registered on neither observer', path)
+
+    def _recover_unwatched(self, handler):
+        """把流没起来的目录救回来: 先重排一次, 仍失败就降级成轮询.
+
+        覆盖率优先于机制统一 —— 一个静默不被监视的目录比多几个轮询线程糟得多.
+        """
+        if self._emitter_map(self.observer) is None:
+            return
+        time.sleep(self._EMITTER_SETTLE_SECONDS)
+        dropped = self._dropped_watches()
+        if not dropped:
+            return
+
+        failed = dict(dropped)
+        for path, recursive in dropped.items():
+            logger.warning('FSEvents stream for %s did not start; rescheduling it', path)
+            try:
+                # 失效的 watch 还留在 watchdog 的内部映射里, 不先 unschedule 就不会新建 emitter
+                self._unschedule(path)
+                self._path_to_watch[path] = self.observer.schedule(handler, path, recursive=recursive)
+                failed.pop(path, None)
+            except Exception:  # noqa: BLE001 — 单个目录失败不该拖垮整个 watcher
+                logger.exception('Cannot reschedule %s', path)
+
+        if failed != dropped:
+            time.sleep(self._EMITTER_SETTLE_SECONDS)
+            # 重排后还死的加回来 (重排抛错的已经不在 observer 里, 以 failed 里的为准)
+            failed.update({path: dropped[path] for path in self._dropped_watches() if path in dropped})
+        if not failed:
+            logger.info('Recovered %d FSEvents stream(s)', len(dropped))
+            return
+
+        polled = self._poll_instead(failed, handler)
+        if polled:
+            logger.error(
+                '%d of %d folder(s) have no FSEvents stream; polling them every %ss instead '
+                '(coverage over mechanism): %s',
+                len(polled),
+                len(failed),
+                POLLING_FALLBACK_SECONDS,
+                sorted(polled),
+            )
+
+    def _poll_instead(self, paths: dict[str, bool], handler) -> list[str]:
+        """把这些目录挂到兜底 observer 上, 返回真正挂上的目录.
+
+        复用已存在的兜底 observer: 重绑 self.fallback_observer 会让上一个的线程失去句柄
+        (再也没人能 stop 它们). 句柄只在 start() 成功后才留下 —— 否则下一次调用会跳过
+        start(), emitter 永远不会起来.
+        """
+        if self.fallback_observer is None:
+            try:
+                observer = PollingObserver(timeout=POLLING_FALLBACK_SECONDS)
+                observer.start()
+                self.fallback_observer = observer
+            except Exception:  # noqa: BLE001 — 兜底本身失败只能记下来, 不能再拖垮启动
+                logger.exception('Cannot start the polling observer for %s', sorted(paths))
+                return []
+        polled = []
+        for path, recursive in paths.items():
+            try:
+                self._path_to_watch[path] = self.fallback_observer.schedule(handler, path, recursive=recursive)
+                self._fallback_paths[path] = recursive
+                polled.append(path)
+            except Exception:  # noqa: BLE001 — 单个目录失败不该拖垮其它目录
+                logger.exception('Cannot poll %s; it stays unwatched', path)
+        return polled
+
+    def _recover_pollers(self, handler) -> None:
+        """兜底 observer 的调度线程活着, 但它下面某个目录的轮询线程可能已经自己停了.
+
+        watchdog 的 PollingEmitter 碰到快照 OSError (挂载点消失 / 权限抖动) 会 queue 一个
+        DirDeletedEvent 然后自己 stop(): observer 还活着, 那个目录却再没人看.
+        """
+        emitters = self._emitter_map(self.fallback_observer)
+        if emitters is None:
+            return
+        dead = {watch.path: watch.is_recursive for watch, emitter in emitters.items() if not emitter.is_alive()}
+        if not dead:
+            return
+        logger.warning('Polling stopped for %d folder(s); re-scheduling: %s', len(dead), sorted(dead))
+        for path, recursive in dead.items():
+            self._unschedule(path)
+            self._poll_instead({path: recursive}, handler)
+
+    def _rebuild_fallback(self, handler) -> None:
+        """兜底 observer 自己死了: 重建它.
+
+        它现在是那几个目录的**唯一**监视者, 静默死掉就是把它们变回"没人看"的状态.
+        """
+        old, self.fallback_observer = self.fallback_observer, None
+        if old is not None:
+            # 和 _retire_observer 一样要 stop+join: 否则每个轮询线程都留在后台,
+            # 每 5s 拍一次全树快照, 而 _signal_handler 再也摸不到它们
+            try:
+                old.stop()
+                old.join(timeout=5)
+            except Exception:  # noqa: BLE001 — 回收失败不该阻止重建
+                logger.exception('Failed to stop the dead fallback observer')
+        paths = dict(self._fallback_paths)
+        self._fallback_paths.clear()
+        if not paths:
+            return
+        polled = self._poll_instead(paths, handler)
+        if len(polled) < len(paths):
+            # 没挂上的目录只能靠日志了 (ERROR 带目录名); 不复原名单, 否则每秒循环会重试刷日志
+            logger.error('Could not rebuild polling for: %s', sorted(set(paths) - set(polled)))
 
     def _resolve_config_paths(self, configured: list[str], recursive: bool):
         """config.toml 声明的目录: 过滤不存在项, 只对 recursive 的子树折叠嵌套.
