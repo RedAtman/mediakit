@@ -12,6 +12,7 @@ import time
 from sqlalchemy.exc import SQLAlchemyError
 
 from src.models import Media
+from src.models.media import MediaRowMissing
 from utils.logger.text import one_line
 from utils.progress import BaseProgress
 
@@ -72,7 +73,8 @@ class MediaStateProgress(BaseProgress):
         # State.compress (ge=-2, le=2) 抛 ValidationError 把整次压缩弄挂.
         try:
             self.model.update_state('compress', min(self.percent, 1.0))
-        except (SQLAlchemyError, OSError) as err:
-            # 磁盘满 / DB 打不开: 让读取循环继续跑, 下一次写入成功时进度自然续上.
+        except (SQLAlchemyError, OSError, MediaRowMissing) as err:
+            # 磁盘满 / DB 打不开 / 行已被删 (MediaRowMissing): 让读取循环继续跑,
+            # 下一次写入成功时进度自然续上.
             # 抛出去会穿透 monitor.run 杀死读取线程 —— 实测冻结 9.5 小时且不可见.
             _report_write_failure(err)

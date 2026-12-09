@@ -105,7 +105,25 @@ class TestProgressWriteResilience(TestCase):
 
         warnings = [line for line in logs.output if 'Storage not writable' in line]
         self.assertEqual(len(warnings), 1, f'应当只告警一次, 实际 {warnings}')
+        # "and recover": 第 4 次真的写进去了, 否则测试名字在说谎
+        self.assertEqual(model.update_state.call_count, 4)
         self.assertIn('encoding continues', warnings[0])
         # SQLAlchemy 的错误串本身是三行 (摘要 + [SQL: ...] + 文档链接); 告警必须压成一行,
         # 否则一条运维告警淹没日志也难 grep.
         self.assertNotIn('\n', warnings[0].strip(), f'告警不应跨行: {warnings[0]!r}')
+
+    def test_missing_row_is_swallowed_like_a_storage_failure(self):
+        """被删掉的行 (LookupError) 也不能把读取线程带死."""
+        from src.progress import MediaStateProgress
+
+        model = mock.MagicMock()
+        from src.models.media import MediaRowMissing
+
+        model.update_state.side_effect = MediaRowMissing('media row x no longer exists')
+        progress = MediaStateProgress(total=100, model=model)
+
+        # 固定发射间隔: 否则是否真的调到 update_state 取决于机器 uptime (实测门槛 15s)
+        with mock.patch.object(MediaStateProgress, 'EMIT_INTERVAL', 0.0):
+            progress.current = 50  # 不应抛
+
+        self.assertEqual(model.update_state.call_count, 1)
