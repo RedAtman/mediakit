@@ -17,7 +17,7 @@ import time
 from sqlalchemy.exc import SQLAlchemyError
 
 from src.models._session import session
-from src.models.media import Base, Media
+from src.models.media import Base, Media, MediaRowMissing
 from src.schemas import StateChoices
 from src.tasks import running
 from utils import file
@@ -39,6 +39,7 @@ def settle(task, ok: bool):
     下一个 daemon 也不会再处理它 (实测磁盘满时会这样静默丢账).
     """
     media = None
+    dropped = False
     try:
         with session(Base.metadata) as s:
             media = s.query(Media).filter(Media.md5 == task.key).first()
@@ -48,8 +49,16 @@ def settle(task, ok: bool):
                 s.expunge(media)
         if media is None:
             logger.warning('Adopted task %s has no media row; dropping it', task.key)
+            dropped = True
         else:
             media.update_state('compress', StateChoices.finished if ok else StateChoices.failed)
+    except MediaRowMissing as err:
+        # 行在两次会话之间消失: 重试永远不会成功, 所以和上面 "没有 media 行" 一样丢弃
+        # (而不是像存储故障那样保留登记). 不丢弃的话, 每次 daemon 启动都会再告警一次,
+        # 并留下一条永远结不掉的 running_task.
+        logger.warning('Cannot settle task %s (%s); dropping it', task.key, one_line(err))
+        ok = False
+        dropped = True
     except (SQLAlchemyError, OSError) as err:
         logger.warning(
             'Cannot settle task %s (%s); keeping the registration for the next start', task.key, one_line(err)
@@ -65,7 +74,8 @@ def settle(task, ok: bool):
         running.forget(task.key)
     except (SQLAlchemyError, OSError) as err:
         logger.warning('Cannot clear the registration of task %s (%s)', task.key, one_line(err))
-    logger.info('Settled adopted task %s: %s', task.key, 'finished' if ok else 'failed (will retry)')
+    if not dropped:
+        logger.info('Settled adopted task %s: %s', task.key, 'finished' if ok else 'failed (will retry)')
 
 
 class _LivenessProbe:

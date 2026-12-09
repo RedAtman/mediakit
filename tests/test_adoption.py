@@ -272,6 +272,35 @@ class MonitorCrashDuringAdoptionTest(unittest.TestCase):
 class SettleUnderStorageFailureTest(unittest.TestCase):
     """存储不可写时结账失败, 但登记必须保留 (否则这次结账彻底丢了)."""
 
+
+class SettleWhenTheRowVanishesTest(unittest.TestCase):
+    """行在两次会话之间消失: 重试永远不可能成功, 所以必须丢弃登记而不是留着."""
+
+    def test_settle_drops_the_registration_when_the_row_vanished(self):
+        from src.models.media import MediaRowMissing
+        from src.tasks import adoption
+
+        task = mock.Mock(key='d' * 32, input_path='/tmp/in.mp4')
+        row = mock.Mock()
+        row.update_state.side_effect = MediaRowMissing('media row gone')
+        fake_session = mock.MagicMock()
+        fake_session.__enter__.return_value.query.return_value.filter.return_value.first.return_value = row
+
+        with (
+            mock.patch('src.tasks.adoption.session', return_value=fake_session),
+            mock.patch('src.tasks.adoption.running.forget') as forget,
+            mock.patch('src.tasks.adoption.file.soft_remove') as soft_remove,
+            self.assertLogs(level='WARNING') as logs,
+        ):
+            adoption.settle(task, ok=True)  # 不应抛 (旧代码这里会把 daemon 启动带崩)
+
+        # 行没了就永远结不掉: 留着登记 = 每次启动都再告警一次
+        forget.assert_called_once_with(task.key)
+        # 源文件不能动: 它已经无处可查, 移走就是彻底丢文件
+        soft_remove.assert_not_called()
+        self.assertTrue(any('dropping it' in line for line in logs.output))
+        self.assertFalse(any('keeping the registration' in line for line in logs.output))
+
     def test_settle_keeps_the_registration_when_the_db_is_unwritable(self):
         from sqlalchemy.exc import OperationalError
 
