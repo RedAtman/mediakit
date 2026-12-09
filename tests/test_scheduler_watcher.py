@@ -6,6 +6,7 @@ from unittest import TestCase, mock
 
 from src.config_file import Settings
 from src.file.pid import daemon_pid_path
+from src.schedulers.watcher import _Watch
 from utils import exceptions
 
 
@@ -35,7 +36,8 @@ class TestWatcherScheduler(TestCase):
         self.assertTrue(hasattr(s, '_config_poll_interval'))
         self.assertTrue(hasattr(s, '_last_config_check'))
         self.assertTrue(hasattr(s, '_watched_paths'))
-        self.assertTrue(hasattr(s, '_path_to_watch'))
+        self.assertTrue(hasattr(s, '_watches'))
+        self.assertTrue(hasattr(s, 'fallback_observer'))
         self.assertTrue(hasattr(s, '_recursive'))
         self.assertTrue(hasattr(s, '_media_type'))
         self.assertTrue(hasattr(s, '_max_workers'))
@@ -132,7 +134,7 @@ class TestWatcherScheduler(TestCase):
         scheduler._run_event_loop()
         self.assertTrue(mock_obs.is_alive.called)
 
-    def test_observer_restart_on_death(self):
+    def test_observer_death_does_not_restart_the_thread(self):
         scheduler = self.scheduler
         scheduler._setup_observer = mock.Mock()
         scheduler._feed_existing = mock.Mock()
@@ -142,9 +144,10 @@ class TestWatcherScheduler(TestCase):
         scheduler.observer = mock_obs
         scheduler._stop_event = mock.Mock()
         scheduler._stop_event.is_set.side_effect = [False, False, True]
-        with mock.patch('logging.Logger.warning'):
+        with mock.patch('logging.Logger.error'):
             scheduler._run_event_loop()
-        self.assertEqual(mock_obs.start.call_count, 1)
+        # 线程只能 start 一次: 再 start() 会抛 RuntimeError 带走主循环, 只能降级
+        mock_obs.start.assert_not_called()
 
     def test_signal_handler_sets_stop_event(self):
         scheduler = self.scheduler
@@ -848,7 +851,7 @@ class TestWatcherScheduler(TestCase):
         scheduler.observer = mock.Mock()
         mock_watch_old = mock.Mock()
         mock_watch_keep = mock.Mock()
-        scheduler._path_to_watch = {'/olddir': mock_watch_old, '/keepdir': mock_watch_keep}
+        scheduler._watches = {'/olddir': _Watch(mock_watch_old, False), '/keepdir': _Watch(mock_watch_keep, False)}
 
         with mock.patch('src.schedulers.watcher.os.path.getmtime', return_value=200.0):
             with mock.patch('src.schedulers.watcher.os.path.isfile', return_value=True):
@@ -858,14 +861,14 @@ class TestWatcherScheduler(TestCase):
 
         scheduler.observer.unschedule.assert_called_once_with(mock_watch_old)
         self.assertEqual(scheduler._watched_paths, {'/keepdir'})
-        self.assertNotIn('/olddir', scheduler._path_to_watch)
+        self.assertNotIn('/olddir', scheduler._watches)
 
     def test_check_config_changes_both_add_and_remove(self):
         scheduler = self.scheduler
         scheduler._config_filepath = '/tmp/fake_folder.sh'
         scheduler._config_mtime = 100.0
         scheduler._watched_paths = {'/removeme', '/keep'}
-        scheduler._path_to_watch = {'/removeme': mock.Mock(), '/keep': mock.Mock()}
+        scheduler._watches = {'/removeme': _Watch(mock.Mock(), False), '/keep': _Watch(mock.Mock(), False)}
         scheduler.observer = mock.Mock()
         scheduler._feed_existing = mock.Mock()
 
@@ -937,7 +940,7 @@ class TestWatcherScheduler(TestCase):
         scheduler._config_filepath = '/tmp/fake_folder.sh'
         scheduler._config_mtime = 100.0
         scheduler._watched_paths = set()
-        scheduler._path_to_watch = {}
+        scheduler._watches = {}
         scheduler.observer = mock.Mock()
 
         with mock.patch('src.schedulers.watcher.os.path.getmtime', return_value=200.0):
@@ -964,7 +967,7 @@ class TestWatcherScheduler(TestCase):
         scheduler._config_filepath = '/tmp/fake_folder.sh'
         scheduler._config_mtime = 100.0
         scheduler._watched_paths = set()
-        scheduler._path_to_watch = {}
+        scheduler._watches = {}
         scheduler.observer = None  # never installed at startup
         scheduler._recursive = False
         scheduler._media_type = 'video'
@@ -980,7 +983,8 @@ class TestWatcherScheduler(TestCase):
 
         mock_setup.assert_called_once()
         mock_feed.assert_called_once_with('/now_valid', 'video', 1)
-        self.assertEqual(scheduler._watched_paths, {'/now_valid'})
+        # 登记项由 _setup_multi_observer 建立 (这里被 mock, 所以集合仍为空);
+        # 它自己的簿记由 TestWatcherMultiFolder 断言.
         self.assertEqual(scheduler._config_mtime, 200.0)
 
 
@@ -1175,8 +1179,8 @@ class TestDynamicConfigIntegration(TestCase):
 
         self.assertNotIn('/tmp/dir1', s._watched_paths)
         self.assertIn('/tmp/dir2', s._watched_paths)
-        self.assertNotIn('/tmp/dir1', s._path_to_watch)
-        self.assertIn('/tmp/dir2', s._path_to_watch)
+        self.assertNotIn('/tmp/dir1', s._watches)
+        self.assertIn('/tmp/dir2', s._watches)
 
 
 def test_signal_handler_detaches_instead_of_waiting():
@@ -1266,3 +1270,402 @@ def test_replacing_the_observer_stops_the_old_one():
     created[0].join.assert_called_once_with(timeout=5)
     created[1].stop.assert_not_called()
     assert scheduler.observer is created[1]
+
+
+# ---------------------------------------------------------------------------
+# 流丢失的审计 (设计: docs/design/2026-12-09-watcher-stream-loss.md §7.1)
+#
+# 这些测试只用公开接缝: 审计通过模块级 _is_live(observer, watch) 判活, 测试把它替换成
+# 一个纯 dict 查询. 不 mock watchdog 的私有 _emitter_for_watch —— 0.1.21 的假对象用身份
+# 比较, 恰好掩盖了"对错的 observer 静默成功"那个 bug.
+# ---------------------------------------------------------------------------
+
+
+def _scheduler_with_watches(paths_recursive: dict[str, bool]):
+    from src.schedulers.watcher import WatcherScheduler, _Watch
+
+    scheduler = WatcherScheduler()
+    scheduler._handler = mock.Mock()
+    scheduler.observer = mock.Mock()
+    scheduler._watches = {path: _Watch(mock.Mock(name=f'watch{path}'), rec) for path, rec in paths_recursive.items()}
+    return scheduler
+
+
+def test_audit_moves_a_dead_stream_to_polling_and_never_touches_fsevents():
+    """核心不变量: 恢复路径绝不再调 FSEventStreamCreate.
+
+    0.1.21 在 231 个 emitter 刚起的当口重排一条流, 把 SystemError 升级成 FSEvents
+    内部的 malloc trap, daemon 直接崩死 (2026-12-09 三次实测).
+    """
+    from src.schedulers import watcher as watcher_module
+
+    scheduler = _scheduler_with_watches({'/dead': True, '/alive': False})
+    alive = {rec.watch: path != '/dead' for path, rec in scheduler._watches.items()}
+
+    with (
+        mock.patch.object(watcher_module, '_is_live', side_effect=lambda _obs, w: alive[w]),
+        mock.patch.object(watcher_module, 'PollingObserver') as polling_cls,
+    ):
+        scheduler._audit_watches()
+
+    polling_cls.assert_called_once_with(timeout=5.0)
+    polling_cls.return_value.schedule.assert_called_once()
+    args, kwargs = polling_cls.return_value.schedule.call_args
+    assert args[1] == '/dead'
+    assert kwargs['recursive'] is True, 'per-path recursive 不能被降级'
+    # 主 observer 全程只读: 一次 schedule/unschedule 都不许有
+    scheduler.observer.schedule.assert_not_called()
+    scheduler.observer.unschedule.assert_not_called()
+    assert scheduler._watches['/dead'].polled is True
+
+
+def test_audit_leaves_a_healthy_setup_completely_alone():
+    from src.schedulers import watcher as watcher_module
+
+    scheduler = _scheduler_with_watches({'/a': False, '/b': False})
+
+    with (
+        mock.patch.object(watcher_module, '_is_live', return_value=True),
+        mock.patch.object(watcher_module, 'PollingObserver') as polling_cls,
+    ):
+        scheduler._audit_watches()
+
+    polling_cls.assert_not_called()
+    scheduler.observer.unschedule.assert_not_called()
+
+
+def test_audit_does_not_re_schedule_an_already_polled_folder():
+    """已在轮询的目录不能被反复拔插: 那个窗口里它们没人看着."""
+    from src.schedulers import watcher as watcher_module
+
+    scheduler = _scheduler_with_watches({'/a': False})
+    with (
+        mock.patch.object(watcher_module, '_is_live', return_value=True),
+        mock.patch.object(watcher_module, 'PollingObserver') as polling_cls,
+    ):
+        scheduler._poll({'/a': False})
+        polling_cls.return_value.schedule.reset_mock()
+        scheduler._audit_watches()
+
+    polling_cls.return_value.schedule.assert_not_called()
+    assert scheduler._watches['/a'].polled is True
+
+
+def test_audit_does_not_resurrect_a_path_removed_from_the_config():
+    """审计遍历的是我们自己的登记表, 不是 watchdog 的映射 —— 删掉的目录不可能复活."""
+    from src.schedulers import watcher as watcher_module
+
+    scheduler = _scheduler_with_watches({'/gone': False})
+    with (
+        mock.patch.object(watcher_module, '_is_live', return_value=False),
+        mock.patch.object(watcher_module, 'PollingObserver') as polling_cls,
+    ):
+        scheduler._audit_watches()  # 死 -> 轮询
+        assert scheduler._watches['/gone'].polled is True
+
+        scheduler._forget('/gone')  # 配置里删掉
+        polling_cls.return_value.schedule.reset_mock()
+        scheduler._audit_watches()
+
+    polling_cls.return_value.schedule.assert_not_called()
+    assert '/gone' not in scheduler._watches
+
+
+def test_audit_disables_recovery_when_liveness_cannot_be_read():
+    """私有结构不在了: 不猜, 停用恢复, 且只提示一次."""
+    from src.schedulers import watcher as watcher_module
+
+    scheduler = _scheduler_with_watches({'/a': False})
+    with (
+        mock.patch.object(watcher_module, '_is_live', return_value=None),
+        mock.patch.object(watcher_module, 'PollingObserver') as polling_cls,
+        mock.patch.object(watcher_module, 'logger') as logger,
+    ):
+        scheduler._audit_watches()
+        scheduler._audit_watches()
+
+    polling_cls.assert_not_called()
+    assert logger.warning.call_count == 1, logger.warning.call_args_list
+
+
+def test_one_unpollable_folder_does_not_stop_the_others():
+    from src.schedulers import watcher as watcher_module
+
+    scheduler = _scheduler_with_watches({})
+    polling = mock.MagicMock()
+
+    def _schedule(handler, path, recursive=False):
+        if path == '/bad':
+            raise OSError('permission denied')
+        return mock.Mock(name=path)
+
+    polling.schedule.side_effect = _schedule
+    with mock.patch.object(watcher_module, 'PollingObserver', return_value=polling):
+        polled = scheduler._poll({'/bad': False, '/good': True})
+
+    assert polled == ['/good']
+    assert scheduler._watches['/good'].polled is True
+    # 挂不上的目录留着登记 (watch=None), 下一次审计会再试, 不会静默消失
+    assert scheduler._watches['/bad'].watch is None
+    assert '/bad' in scheduler._poll_failed
+
+
+def test_forget_unschedules_on_the_owning_observer():
+    """归属来自登记项: 对错的 observer 调 unschedule 会静默摘错 emitter 或抛 KeyError."""
+    from src.schedulers import watcher as watcher_module
+
+    scheduler = _scheduler_with_watches({'/polled': False, '/streamed': False})
+    with mock.patch.object(watcher_module, 'PollingObserver') as polling_cls:
+        scheduler._poll({'/polled': False})
+    fallback_watch = scheduler._watches['/polled'].watch
+    streamed_watch = scheduler._watches['/streamed'].watch
+
+    scheduler._forget('/polled')
+    scheduler._forget('/streamed')
+
+    polling_cls.return_value.unschedule.assert_called_once_with(fallback_watch)
+    scheduler.observer.unschedule.assert_called_once_with(streamed_watch)
+    assert scheduler._watches == {}
+
+
+def test_retiring_the_observer_stops_both_and_clears_records():
+    from src.schedulers import watcher as watcher_module
+
+    scheduler = _scheduler_with_watches({'/a': False})
+    with mock.patch.object(watcher_module, 'PollingObserver'):
+        scheduler._poll({'/a': False})
+    scheduler._stop_observer = mock.Mock()
+
+    scheduler._retire_observer()
+
+    stopped = [call.args[0] for call in scheduler._stop_observer.call_args_list]
+    assert scheduler.observer is None
+    assert len(stopped) == 2, stopped  # 兜底 + 主
+    assert scheduler._watches == {}, '登记项不能指向已退役的 observer'
+
+
+def test_setup_records_every_path_with_its_recursive_flag():
+    from src.schedulers import watcher as watcher_module
+    from src.schedulers.watcher import WatcherScheduler
+
+    scheduler = WatcherScheduler()
+    with (
+        mock.patch.object(watcher_module, 'Observer') as observer_cls,
+        mock.patch.object(watcher_module, 'DebounceBuffer'),
+        mock.patch.object(watcher_module, 'FileStabilityTracker'),
+        mock.patch.object(watcher_module, '_WatchEventHandler'),
+        mock.patch.object(watcher_module, '_include_categories', return_value=set()),
+    ):
+        scheduler._setup_multi_observer(['/tmp/deep', '/tmp/flat'], False, 'video', 1)
+
+    assert scheduler._watches['/tmp/deep'].recursive == scheduler._resolver.recursive_for('/tmp/deep', False)
+    assert scheduler._watches['/tmp/flat'].recursive is False
+    assert set(scheduler._watched_paths) == {'/tmp/deep', '/tmp/flat'}
+    observer_cls.return_value.schedule.assert_called()
+
+
+# --- 这些是评审抓出来的覆盖缺口, 每一条都对应一个真 bug 类 ---------------------
+
+
+def test_audit_is_wired_into_the_event_loop():
+    """审计必须真的被主循环调用: 三行接线删掉, 整套测试曾经全绿."""
+    from src.schedulers import watcher as watcher_module
+    from src.schedulers.watcher import WatcherScheduler
+
+    scheduler = WatcherScheduler()
+    scheduler.observer = mock.Mock()
+    scheduler.observer.is_alive.return_value = True
+    scheduler._last_audit = 0.0
+
+    with (
+        mock.patch.object(scheduler, '_audit_watches') as audit,
+        mock.patch.object(scheduler, '_check_config_file_changes'),
+        mock.patch.object(scheduler._stop_event, 'is_set', side_effect=[False, True]),
+        mock.patch.object(watcher_module.time, 'sleep'),
+    ):
+        scheduler._run_event_loop()
+
+    assert audit.call_count == 1, '审计没有被主循环调用, 整套恢复逻辑等于不存在'
+
+
+def test_a_poll_start_failure_keeps_the_record_for_the_next_audit():
+    """兜底 observer 起不来时不能把登记项删掉.
+
+    删掉的话路径同时从 _watches 和 _watched_paths 消失, 下一次配置变更会把它当新目录,
+    在主 observer 上重新建一条 FSEvents 流 —— 正好回到 0.1.21 的崩溃路径.
+    """
+    from src.schedulers import watcher as watcher_module
+
+    scheduler = _scheduler_with_watches({'/dead': False})
+    with (
+        mock.patch.object(watcher_module, '_is_live', return_value=False),
+        mock.patch.object(watcher_module, 'PollingObserver', side_effect=RuntimeError("can't start new thread")),
+    ):
+        scheduler._audit_watches()  # 不应抛
+
+    assert '/dead' in scheduler._watches, '起不来也不能丢登记项'
+    assert scheduler._watches['/dead'].polled is False, '还没挂到轮询上'
+    assert '/dead' in scheduler._watched_paths, '配置集合也不能少'
+
+
+def test_a_dead_polling_observer_is_rebuilt_before_scheduling():
+    """watchdog 在 io 线程已死的 observer 上 schedule() 不报错也不启动 emitter —— 必须重建."""
+    from src.schedulers import watcher as watcher_module
+
+    scheduler = _scheduler_with_watches({})
+    dead_poller = mock.Mock()
+    dead_poller.is_alive.return_value = False
+    scheduler.fallback_observer = dead_poller
+
+    with mock.patch.object(watcher_module, 'PollingObserver') as polling_cls:
+        polled = scheduler._poll({'/a': True})
+
+    assert polled == ['/a']
+    dead_poller.stop.assert_called_once()
+    polling_cls.return_value.start.assert_called_once()
+    assert scheduler.fallback_observer is polling_cls.return_value
+
+
+def test_a_dead_polling_emitter_is_unscheduled_before_rescheduling():
+    """死 emitter 还在映射里: 不先 unschedule, watchdog 会认为已调度而复用它."""
+    from src.schedulers import watcher as watcher_module
+
+    scheduler = _scheduler_with_watches({'/a': False})
+    with mock.patch.object(watcher_module, 'PollingObserver') as polling_cls:
+        scheduler._poll({'/a': False})
+        first_watch = scheduler._watches['/a'].watch
+        polling_cls.return_value.schedule.reset_mock()
+
+        # 轮询线程自己停了 (挂载点消失之类), 审计再救一次
+        scheduler._poll({'/a': False})
+
+    polling_cls.return_value.unschedule.assert_called_once_with(first_watch)
+    assert polling_cls.return_value.schedule.call_args[0][1] == '/a'
+
+
+def test_is_live_distinguishes_dead_observer_from_missing_private_map():
+    """三种事实不能混淆: 否则一条怪记录会关掉全部恢复."""
+    from src.schedulers.watcher import _is_live
+
+    watch = object()
+    emitter_alive = mock.Mock()
+    emitter_alive.is_alive.return_value = True
+    emitter_dead = mock.Mock()
+    emitter_dead.is_alive.return_value = False
+
+    live_observer = mock.Mock()
+    live_observer.is_alive.return_value = True
+    live_observer._emitter_for_watch = {watch: emitter_alive}
+    assert _is_live(live_observer, watch) is True
+
+    live_observer._emitter_for_watch = {watch: emitter_dead}
+    assert _is_live(live_observer, watch) is False
+
+    # watch 不在映射里 = 没有 emitter = 没人看
+    assert _is_live(live_observer, object()) is False
+
+    # observer 线程死了 = 也放不出事件, 哪怕 emitter 看着还活着
+    dead_observer = mock.Mock()
+    dead_observer.is_alive.return_value = False
+    dead_observer._emitter_for_watch = {watch: emitter_alive}
+    assert _is_live(dead_observer, watch) is False
+
+    # 私有结构整个不存在 = 判断不了
+    anonymous = mock.Mock(spec=['is_alive'])
+    assert _is_live(anonymous, watch) is None
+
+
+def test_audit_asks_liveness_of_the_owning_observer():
+    """归属选错在真 watchdog 里会返回 False, 于是已轮询的目录被反复重挂."""
+    from src.schedulers import watcher as watcher_module
+
+    scheduler = _scheduler_with_watches({'/polled': False})
+    with mock.patch.object(watcher_module, 'PollingObserver') as polling_cls:
+        scheduler._poll({'/polled': False})
+
+    seen = []
+
+    def fake_is_live(observer, watch):
+        seen.append(observer)
+        return True
+
+    with mock.patch.object(watcher_module, '_is_live', side_effect=fake_is_live):
+        scheduler._audit_watches()
+
+    assert seen == [polling_cls.return_value], '轮询目录必须去问兜底 observer'
+
+
+def test_the_exit_path_does_not_join_the_observers():
+    """SIGTERM 不许因为回收而卡住: 两个 observer 都只用 stop(), 不等 join."""
+    from src.schedulers.watcher import WatcherScheduler
+
+    scheduler = WatcherScheduler()
+    scheduler._hard_exit_allowed = False
+    scheduler.observer = mock.Mock()
+    scheduler.fallback_observer = mock.Mock()
+
+    with (
+        mock.patch.object(WatcherScheduler, '_shutdown_cpu_throttling'),
+        mock.patch.object(WatcherScheduler, '_cleanup_pid_file'),
+    ):
+        scheduler._signal_handler(signal.SIGTERM, None)
+
+    scheduler.observer.stop.assert_called_once()
+    scheduler.fallback_observer.stop.assert_called_once()
+    scheduler.observer.join.assert_not_called()
+    scheduler.fallback_observer.join.assert_not_called()
+
+
+def test_a_dead_main_observer_degrades_instead_of_starting_again():
+    """死线程不能 start() 第二次: 会抛 RuntimeError 把主循环带走, 抢在审计前面.
+
+    正确行为: 保留引用 (置 None 会让 _is_live 返回 None 而关掉恢复), 记一条 error,
+    让审计把目录降级到轮询.
+    """
+    from src.schedulers import watcher as watcher_module
+    from src.schedulers.watcher import WatcherScheduler
+
+    scheduler = WatcherScheduler()
+    dead = mock.Mock()
+    dead.is_alive.return_value = False
+    scheduler.observer = dead
+
+    with (
+        mock.patch.object(scheduler._stop_event, 'is_set', side_effect=[False, True]),
+        mock.patch.object(scheduler, '_audit_watches'),
+        mock.patch.object(scheduler, '_check_config_file_changes'),
+        mock.patch.object(watcher_module.time, 'sleep'),
+        mock.patch.object(watcher_module, 'logger') as logger,
+    ):
+        scheduler._run_event_loop()  # 不应抛
+
+    dead.start.assert_not_called()
+    assert scheduler.observer is dead, '不能置 None, 否则 _is_live 返回 None 会关掉恢复'
+    assert scheduler._observer_degraded is True
+    assert any('degrading' in str(c).lower() for c in logger.error.call_args_list), logger.error.call_args_list
+
+
+def test_a_mass_death_degrades_in_batches_to_keep_the_loop_alive():
+    """每个轮询线程启动时都在主线程拍一次全树快照: 233 个同时转会把事件循环卡死."""
+    from src.schedulers import watcher as watcher_module
+    from src.schedulers.watcher import DEGRADE_BATCH, WatcherScheduler
+
+    scheduler = WatcherScheduler()
+    scheduler._handler = mock.Mock()
+    scheduler.observer = mock.Mock()
+    scheduler._watches = {
+        f'/dir{i:03d}': __import__('src.schedulers.watcher', fromlist=['_Watch'])._Watch(mock.Mock(), False)
+        for i in range(DEGRADE_BATCH * 2)
+    }
+
+    with (
+        mock.patch.object(watcher_module, '_is_live', return_value=False),
+        mock.patch.object(watcher_module, 'PollingObserver') as polling_cls,
+        mock.patch.object(watcher_module, 'logger') as logger,
+    ):
+        scheduler._audit_watches()
+
+    assert polling_cls.return_value.schedule.call_count == DEGRADE_BATCH
+    assert any('Degrading' in str(c) for c in logger.warning.call_args_list), logger.warning.call_args_list
+    still_streamed = [p for p, r in scheduler._watches.items() if not r.polled]
+    assert len(still_streamed) == DEGRADE_BATCH, '其余目录应当保留到下一轮'
