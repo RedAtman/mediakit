@@ -215,7 +215,7 @@ class TestWatcherScheduler(TestCase):
             scheduler._folders_file = str(listing)
             scheduler._config_mtime = 100.0
             scheduler._folders_mtime = 100.0
-            scheduler._watched_paths = {'/tmp/reload-cfg/a'}
+            scheduler._watches = {'/tmp/reload-cfg/a': _Watch(mock.Mock(), False)}
             scheduler.observer = mock.Mock()
 
             def fake_mtime(path):
@@ -829,7 +829,7 @@ class TestWatcherScheduler(TestCase):
         scheduler = self.scheduler
         scheduler._config_filepath = '/tmp/fake_folder.sh'
         scheduler._config_mtime = 100.0
-        scheduler._watched_paths = {'/existing'}
+        scheduler._watches = {'/existing': _Watch(mock.Mock(), False)}
         scheduler.observer = mock.Mock()
         scheduler._feed_existing = mock.Mock()
 
@@ -847,7 +847,6 @@ class TestWatcherScheduler(TestCase):
         scheduler = self.scheduler
         scheduler._config_filepath = '/tmp/fake_folder.sh'
         scheduler._config_mtime = 100.0
-        scheduler._watched_paths = {'/olddir', '/keepdir'}
         scheduler.observer = mock.Mock()
         mock_watch_old = mock.Mock()
         mock_watch_keep = mock.Mock()
@@ -867,7 +866,6 @@ class TestWatcherScheduler(TestCase):
         scheduler = self.scheduler
         scheduler._config_filepath = '/tmp/fake_folder.sh'
         scheduler._config_mtime = 100.0
-        scheduler._watched_paths = {'/removeme', '/keep'}
         scheduler._watches = {'/removeme': _Watch(mock.Mock(), False), '/keep': _Watch(mock.Mock(), False)}
         scheduler.observer = mock.Mock()
         scheduler._feed_existing = mock.Mock()
@@ -888,7 +886,7 @@ class TestWatcherScheduler(TestCase):
         scheduler = self.scheduler
         scheduler._config_filepath = '/tmp/fake_folder.sh'
         scheduler._config_mtime = 100.0
-        scheduler._watched_paths = {'/dir'}
+        scheduler._watches = {'/dir': _Watch(mock.Mock(), False)}
         scheduler.observer = mock.Mock()
 
         with mock.patch('src.schedulers.watcher.os.path.getmtime', return_value=100.0):
@@ -902,7 +900,7 @@ class TestWatcherScheduler(TestCase):
         scheduler = self.scheduler
         scheduler._config_filepath = '/tmp/nonexistent.sh'
         scheduler._config_mtime = 100.0
-        scheduler._watched_paths = {'/dir'}
+        scheduler._watches = {'/dir': _Watch(mock.Mock(), False)}
         scheduler.observer = mock.Mock()
 
         with mock.patch('src.schedulers.watcher.os.path.isfile', return_value=False):
@@ -918,7 +916,7 @@ class TestWatcherScheduler(TestCase):
         scheduler = self.scheduler
         scheduler._config_filepath = '/tmp/fake_folder.sh'
         scheduler._config_mtime = 100.0
-        scheduler._watched_paths = {'/dir'}
+        scheduler._watches = {'/dir': _Watch(mock.Mock(), False)}
         scheduler.observer = mock.Mock()
 
         with mock.patch('src.schedulers.watcher.os.path.getmtime', return_value=200.0):
@@ -939,7 +937,7 @@ class TestWatcherScheduler(TestCase):
         scheduler = self.scheduler
         scheduler._config_filepath = '/tmp/fake_folder.sh'
         scheduler._config_mtime = 100.0
-        scheduler._watched_paths = set()
+        scheduler._watches = {}
         scheduler._watches = {}
         scheduler.observer = mock.Mock()
 
@@ -966,7 +964,7 @@ class TestWatcherScheduler(TestCase):
         scheduler = self.scheduler
         scheduler._config_filepath = '/tmp/fake_folder.sh'
         scheduler._config_mtime = 100.0
-        scheduler._watched_paths = set()
+        scheduler._watches = {}
         scheduler._watches = {}
         scheduler.observer = None  # never installed at startup
         scheduler._recursive = False

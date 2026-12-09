@@ -218,10 +218,10 @@ def test_monitor_for_adopted_does_not_hash_the_whole_input(monkeypatch):
     实测: 三个被收养的 0.66/1.97/3.10 GB 输入并发算 md5, 进度管道要 40~172 秒后才
     建起来, 期间 DB 的 compress 值冻住, 还多出 5.7GB 的磁盘读和三个编码抢 IO.
     """
-    from src.schedulers.watcher import WatcherScheduler
+    from src.schedulers.watcher import WatcherScheduler, _Watch
 
     scheduler = WatcherScheduler()
-    scheduler._watched_paths = {'/tmp/adopt-root'}
+    scheduler._watches = {'/tmp/adopt-root': _Watch(mock.Mock(), False)}
     scheduler._media_type = 'video'
 
     def boom(*args, **kwargs):

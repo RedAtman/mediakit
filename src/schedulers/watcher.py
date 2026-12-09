@@ -399,15 +399,6 @@ class WatcherScheduler:
         """配置里被监视的目录集合 (派生自 _watches, 热重载 diff 用)."""
         return set(self._watches)
 
-    @_watched_paths.setter
-    def _watched_paths(self, paths) -> None:
-        # ponytail: 写入口为了兼容旧调用/测试保留; 只增删登记项, 不碰 observer.
-        # 真正的 schedule/unschedule 只走 _poll / _forget.
-        paths = set(paths)
-        self._watches = {path: rec for path, rec in self._watches.items() if path in paths}
-        for path in paths:
-            self._watches.setdefault(path, _Watch(None, False))
-
     @staticmethod
     def _stop_observer(observer, join: bool = True) -> None:
         """停 (可选 join) 一个 observer; 它下面的 emitter 线程就是这个 observer 的全部 fd/线程.
@@ -501,17 +492,6 @@ class WatcherScheduler:
             FfmpegCurrentFrameStdoutParser,
             [TqdmProgress(total=frames, title=task.input_path), MediaStateProgress(total=frames, model=media)],
         )
-
-    def _watch_root_of(self, path: str) -> str | None:
-        """输入文件属于哪个被监视的根目录 (最长前缀, 与 resolver 同口径)."""
-        normalized = self._normalize_path(path)
-        matches = [root for root in self._watched_paths if self._is_under(normalized, root)]
-        return max(matches, key=len) if matches else None
-
-    @classmethod
-    def _is_under(cls, normalized_path: str, root: str) -> bool:
-        normalized_root = cls._normalize_path(root)
-        return normalized_path == normalized_root or normalized_path.startswith(normalized_root.rstrip('/') + '/')
 
     @staticmethod
     def _running_keys() -> set[str]:
@@ -978,7 +958,7 @@ class WatcherScheduler:
             raw_paths, valid_paths, config_filepath = self._resolve_watch_paths(folder_path, folder_file, recursive)
 
         # --- State initialization for dynamic config monitoring ---
-        self._watched_paths = set(valid_paths)
+        # _watches 由 _setup_observer / _setup_multi_observer 建立 (_watched_paths 是它的投影)
         self._media_type = media_type
         self._max_workers = max_workers
         # 只白名单透传 Video.compress 认的参数, watch 模式下 CLI 显式指定时以 CLI 为准
