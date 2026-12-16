@@ -1,5 +1,6 @@
 from unittest import TestCase, mock
 
+from base.media import BaseMedia
 from base.video import Video
 from config import CONFIG
 from utils.video import VideoResolution
@@ -33,9 +34,11 @@ class TestCompressCommand(TestCase):
             audio_streams = [{'index': 1, 'codec_type': 'audio', 'codec_name': 'aac'}]
         video = object.__new__(Video)
         video.path = '/tmp/src.mp4'
+        metadata = {'streams': [{'index': 0, 'codec_type': 'video', 'codec_name': 'h264'}, *audio_streams]}
         with (
             mock.patch.object(Video, 'resolution', new_callable=mock.PropertyMock, return_value=source_wh),
             mock.patch.object(Video, 'audio_streams', new_callable=mock.PropertyMock, return_value=audio_streams),
+            mock.patch.object(BaseMedia, 'metadata', new_callable=mock.PropertyMock, return_value=metadata),
             mock.patch.object(
                 Video,
                 'decodable_audio_indexes',
@@ -50,13 +53,13 @@ class TestCompressCommand(TestCase):
 
     def test_default_fallback_from_config(self):
         command = self._command((3840, 2160))
-        assert '-vf' in command
-        assert 'scale=1280:720:' in command[command.index('-vf') + 1]
-        assert command[command.index('-r') + 1] == str(CONFIG.COMPRESS_FPS)
+        assert '-filter:v:0' in command
+        assert 'scale=1280:720:' in command[command.index('-filter:v:0') + 1]
+        assert command[command.index('-r:v:0') + 1] == str(CONFIG.COMPRESS_FPS)
 
     def test_no_upscale(self):
         command = self._command((640, 480))
-        assert '-vf' not in command
+        assert '-filter:v:0' not in command
 
     def test_no_decodable_audio_falls_back_to_video_only(self):
         # AVI 音轨 codec_tag 'qg[0][0]' 认不出 -> ffmpeg 建流即 EINVAL, 连视频都不编
@@ -68,8 +71,9 @@ class TestCompressCommand(TestCase):
         command = self._command((640, 480))
         assert command[command.index('-c:a') + 1] == 'aac'
         assert '-an' not in command
-        # 全部音轨都好时维持自动映射, 不要凭空多出 -map 改变选流
-        assert '-map' not in command
+        # 显式映射: 主视频 + 每条可解码音轨 (封面/字幕另有自己的 map)
+        maps = [command[i + 1] for i, part in enumerate(command) if part == '-map']
+        assert maps == ['0:V:0?', '0:a:0']
 
     def test_partially_decodable_audio_keeps_the_good_streams(self):
         # 第二条音轨 codec 认不出: 只有第一条留下, 且必须显式 map (给了 -map 就不再自动选流)
@@ -81,7 +85,7 @@ class TestCompressCommand(TestCase):
             ],
         )
         maps = [command[i + 1] for i, part in enumerate(command) if part == '-map']
-        assert maps == ['0:v:0', '0:a:0']
+        assert maps == ['0:V:0?', '0:a:0']
         assert command[command.index('-c:a') + 1] == 'aac'
         assert '-an' not in command
 
@@ -95,15 +99,15 @@ class TestCompressCommand(TestCase):
             ],
         )
         maps = [command[i + 1] for i, part in enumerate(command) if part == '-map']
-        assert maps == ['0:v:0', '0:a:1']
+        assert maps == ['0:V:0?', '0:a:1']
 
     def test_explicit_resolution_and_fps(self):
         command = self._command((3840, 2160), resolution='FHD', fps=30)
-        assert 'scale=1920:1080:' in command[command.index('-vf') + 1]
-        assert command[command.index('-r') + 1] == '30'
+        assert 'scale=1920:1080:' in command[command.index('-filter:v:0') + 1]
+        assert command[command.index('-r:v:0') + 1] == '30'
 
     def test_config_fallback_overridable(self):
         with mock.patch.object(CONFIG, 'COMPRESS_RESOLUTION', 'UHD'), mock.patch.object(CONFIG, 'COMPRESS_FPS', 60):
             command = self._command((7680, 4320))
-        assert 'scale=3840:2160:' in command[command.index('-vf') + 1]
-        assert command[command.index('-r') + 1] == '60'
+        assert 'scale=3840:2160:' in command[command.index('-filter:v:0') + 1]
+        assert command[command.index('-r:v:0') + 1] == '60'

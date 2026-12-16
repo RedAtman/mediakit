@@ -205,11 +205,14 @@ class AdoptionProgressTest(unittest.TestCase):
             mock.patch('src.tasks.adoption._ALIVE_POLL_SECONDS', 0.02),
             mock.patch('src.tasks.running.is_same_process', return_value=False),
             mock.patch('src.tasks.adoption.file.soft_remove'),
+            mock.patch('src.tasks.adoption.file.preserve_file_metadata') as preserve,
         ):
             adoption.adopt_previous_tasks(lambda pid: None, self._monitor)
 
         self.assertEqual([t.key for t in running.all_tasks()], [])
         self.assertEqual(self._state().get('compress'), StateChoices.finished)
+        # 被收养的任务绕过了 decorator.execute, 产物元信息的拷贝只能靠 settle 这一步
+        preserve.assert_called_once_with('/tmp/in.mp4', '/tmp/out.mp4')
 
 
 def test_monitor_for_adopted_does_not_hash_the_whole_input(monkeypatch):

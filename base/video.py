@@ -39,6 +39,181 @@ def probe_frames(path: str, entry: str = 'nb_frames', count_frames: bool = False
     return int(result) if result.isdigit() else None
 
 
+# 文本字幕: 能转成 mp4 里的 mov_text. 位图字幕 (PGS/VobSub/DVB) 是像素图, mp4 装不下
+_TEXT_SUBTITLE_CODECS = {'mov_text', 'subrip', 'srt', 'ass', 'ssa', 'webvtt', 'text'}
+# mp4 家族: 才认 -movflags use_metadata_tags (mdta 自定义键, 如 iPhone 的 com.apple.quicktime.*)
+_MP4_FAMILY_EXTS = {'mp4', 'm4v', 'mov'}
+
+# x265 认的色彩名 (与 ffprobe 的 color_* 值同名, 只白名单确实要透传的)
+_X265_COLOUR_VALUES = {
+    'bt709',
+    'bt470m',
+    'bt470bg',
+    'smpte170m',
+    'smpte240m',
+    'film',
+    'bt2020',
+    'smpte428',
+    'smpte431',
+    'smpte432',
+    'linear',
+    'log100',
+    'log316',
+    'iec61966-2-4',
+    'iec61966-2-1',
+    'bt1361e',
+    'bt2020-10',
+    'bt2020-12',
+    'smpte2084',
+    'arib-std-b67',
+    'fcc',
+    'ycgco',
+    'bt2020nc',
+    'bt2020c',
+    'gbr',
+}
+
+
+def _rational(value) -> Optional[float]:
+    """ffprobe 的 side data 把比例打印成 'num/den' (偶尔直接是数字)."""
+    if value is None:
+        return None
+    try:
+        if isinstance(value, str) and '/' in value:
+            num, den = value.split('/', 1)
+            return float(num) / float(den)
+        return float(value)
+    except TypeError, ValueError, ZeroDivisionError:
+        return None
+
+
+def _x265_colour_params(stream: dict) -> list[str]:
+    """输入视频流的色彩标签 + HDR 静态元数据 -> x265-params 片段.
+
+    实测 (ffmpeg 9.1): `-color_primaries` / `-color_trc` 两个 CLI 开关对 libx265 不生效,
+    只有 x265 自己的 colorprim/transfer/colormatrix 才会落到 VUI 上, 否则 Finder 的
+    Color profile 就成了 unknown. master-display/max-cll 只在源带 PQ 静态元数据时才写
+    (HLG 没有这两项).
+    """
+    params: list[str] = []
+    for key, probed in (
+        ('colorprim', 'color_primaries'),
+        ('transfer', 'color_transfer'),
+        ('colormatrix', 'color_space'),
+    ):
+        value = (stream.get(probed) or '').lower()
+        if value in _X265_COLOUR_VALUES:
+            params.append(f'{key}={value}')
+
+    for entry in stream.get('side_data_list') or []:
+        kind = entry.get('side_data_type')
+        if kind == 'Mastering display metadata':
+            coords = [
+                _rational(entry.get(k))
+                for k in ('green_x', 'green_y', 'blue_x', 'blue_y', 'red_x', 'red_y', 'white_point_x', 'white_point_y')
+            ]
+            luminance = [_rational(entry.get('max_luminance')), _rational(entry.get('min_luminance'))]
+            coords_ok = [v for v in coords if v is not None]
+            lum_ok = [v for v in luminance if v is not None]
+            if len(coords_ok) != 8 or len(lum_ok) != 2:
+                continue
+            # x265 的单位: 坐标 0.00002 (x50000), 亮度 0.0001 (x10000)
+            c = [round(v * 50000) for v in coords_ok]
+            high, low = round(lum_ok[0] * 10000), round(lum_ok[1] * 10000)
+            params.append(
+                f'master-display=G({c[0]},{c[1]})B({c[2]},{c[3]})R({c[4]},{c[5]})WP({c[6]},{c[7]})L({high},{low})'
+            )
+        elif kind == 'Content light level metadata':
+            max_content, max_average = entry.get('max_content'), entry.get('max_average')
+            if max_content is not None and max_average is not None:
+                params.append(f'max-cll={int(max_content)},{int(max_average)}')
+    return params
+
+
+def _plan_compress_streams(
+    streams: list[dict], decodable_audio: list[int], audio_total: int, path: str, is_mp4: bool
+) -> dict:
+    """算出要搬哪些流以及各自的 codec 参数.
+
+    靠 ffmpeg 自动映射时, 字幕轨 / 封面图整条丢, 位图字幕 / 数据流也从没人提过.
+    - 主视频 -> -c:v (libx265)
+    - 可解码音轨 -> -c:a aac (坏音轨丢掉, 至少留一行 WARNING)
+    - 文本字幕 -> -c:s mov_text (mp4) / copy (其它容器); ass 会丢样式 -> WARNING
+    - 位图字幕 / data (iPhone 的 mebx) / attachment -> 不映射 + WARNING
+    - 封面图 -> copy 并保留 attached_pic disposition
+    """
+    video_stream = next(
+        (s for s in streams if s.get('codec_type') == 'video' and not (s.get('disposition') or {}).get('attached_pic')),
+        {},
+    )
+    subtitle_streams = [s for s in streams if s.get('codec_type') == 'subtitle']
+    attached_pics = [
+        s for s in streams if s.get('codec_type') == 'video' and (s.get('disposition') or {}).get('attached_pic')
+    ]
+    dropped: list[str] = [
+        f'data:{s.get("codec_tag_string") or s.get("codec_name") or "unknown"}'
+        for s in streams
+        if s.get('codec_type') == 'data'
+    ]
+    dropped += [
+        f'attachment:{s.get("codec_name") or "unknown"}' for s in streams if s.get('codec_type') == 'attachment'
+    ]
+
+    # 流映射: 显式列出要搬的流 (给了 -map 之后 ffmpeg 就不再自动选流)
+    mapping = ['-map', '0:V:0?']
+
+    if not decodable_audio:
+        # 静默丢音轨会让输出看起来像坏文件, 必须留一行线索
+        logger.warning('No decodable audio stream, compressing video only: %s', path)
+        audio_args = ['-an']
+    else:
+        for index in decodable_audio:
+            mapping += ['-map', f'0:a:{index}']
+        # 音频: AAC 96k 44100Hz (平衡质量与体积)
+        audio_args = ['-c:a', 'aac', '-b:a', '96k', '-ar', '44100']
+        if audio_total > len(decodable_audio):
+            logger.warning('Dropping %d undecodable audio stream(s): %s', audio_total - len(decodable_audio), path)
+
+    subtitle_args: list[str] = []
+    text_subtitles = 0
+    for sub_index, stream in enumerate(subtitle_streams):
+        codec = (stream.get('codec_name') or '').lower()
+        if codec in _TEXT_SUBTITLE_CODECS:
+            mapping += ['-map', f'0:s:{sub_index}']
+            text_subtitles += 1
+            if is_mp4 and codec in ('ass', 'ssa'):
+                # 只有转 mov_text 才丢样式; 非 mp4 容器是 copy, 样式原样保留
+                logger.warning('Converting styled subtitle (%s) to mov_text; styling is lost: %s', codec, path)
+        else:
+            dropped.append(f'subtitle:{codec or "unknown"}')
+    if text_subtitles:
+        subtitle_args = ['-c:s', 'mov_text' if is_mp4 else 'copy']
+
+    # 封面图: 按原样 copy (不能被 libx265 重编码, 也不能丢 attached_pic disposition).
+    # 没有主视频时 (只有音频+封面的 mp4) 不映射封面: 否则它会变成输出视频流 0 被编码
+    cover_args: list[str] = []
+    if video_stream:
+        for offset, stream in enumerate(attached_pics, start=1):
+            mapping += ['-map', f'0:{stream["index"]}']
+            cover_args += [f'-c:v:{offset}', 'copy']
+    else:
+        if attached_pics:
+            dropped.append('attached_pic:no-main-video')
+        attached_pics = []
+
+    if dropped:
+        logger.warning('Dropping stream(s) the container cannot carry (%s): %s', ', '.join(sorted(set(dropped))), path)
+
+    return {
+        'video_stream': video_stream,
+        'attached_pics': attached_pics,
+        'mapping': mapping,
+        'audio_args': audio_args,
+        'subtitle_args': subtitle_args,
+        'cover_args': cover_args,
+    }
+
+
 class Video(BaseMedia, MixinMediaTranscriber):
     _INCLUDE_TYPE = ['video']
 
@@ -166,7 +341,12 @@ class Video(BaseMedia, MixinMediaTranscriber):
     def resolution(self) -> tuple[int, int]:
         """视频流分辨率. 复用 self.metadata 的 ffprobe 结果, 不再单独 probe 一次."""
         streams = self.metadata.get('streams', [])
-        video_streams = [stream for stream in streams if stream.get('codec_type') == 'video']
+        # 排除封面图: 封面可能排在主视频前面且尺寸很小, 拿它的尺寸决定要不要缩放就错了
+        video_streams = [
+            stream
+            for stream in streams
+            if stream.get('codec_type') == 'video' and not (stream.get('disposition') or {}).get('attached_pic')
+        ]
         if not video_streams:
             raise ValueError('No video streams found')
         return video_streams[0]['width'], video_streams[0]['height']
@@ -457,6 +637,8 @@ class Video(BaseMedia, MixinMediaTranscriber):
             # '-vf', "scale=trunc(iw/6)*2:trunc(ih/6)*2",
         ]
 
+        is_mp4 = ext.lower() in _MP4_FAMILY_EXTS
+
         # Change resolution if needed
         width, height = self.resolution
         if resolution.width >= width:
@@ -466,9 +648,11 @@ class Video(BaseMedia, MixinMediaTranscriber):
         else:
             # 用 scale 保持原始长宽比, 而非 -s 强制目标 WxH (会拉伸/裁剪, 破坏竖屏等非 16:9 视频)
             # force_original_aspect_ratio=decrease 只缩小不放大, 第二个 scale 保证宽高为偶数 (x265 硬性要求)
+            # 必须限定在 v:0: 无限定的 -vf 会被挂到封面图那条 copy 流上, ffmpeg 报
+            # "Filtering and streamcopy cannot be used together" 整个任务失败 (实测)
             command.extend(
                 [
-                    '-vf',
+                    '-filter:v:0',
                     f'scale={resolution.width}:{resolution.height}:'
                     'force_original_aspect_ratio=decrease,scale=trunc(iw/2)*2:trunc(ih/2)*2',
                 ]
@@ -476,57 +660,58 @@ class Video(BaseMedia, MixinMediaTranscriber):
 
         suffix, vcodec, preset = 'compress', 'libx265', 'slow'
         new_file_path = self.create_file_path(self.path, suffix=f'[{suffix}.{vcodec}.{preset}]', ext=ext)
-        # 音轨: 只保留能解码的那几条; 一条都没有时才只处理视频
-        decodable_audio = self.decodable_audio_indexes
-        if not decodable_audio:
-            # 静默丢音轨会让输出看起来像坏文件, 必须留一行线索
-            logger.warning('No decodable audio stream, compressing video only: %s', self.path)
-            audio_args = ['-an']
-        else:
-            # 音频: AAC 96k 44100Hz (平衡质量与体积)
-            audio_args = ['-c:a', 'aac', '-b:a', '96k', '-ar', '44100']
-            dropped = len(self.audio_streams) - len(decodable_audio)
-            if dropped:
-                # 一旦给了 -map, ffmpeg 就不再自动选流, 视频必须显式带上;
-                # 但只在真有坏音轨要丢时才走这条路, 否则维持原来的自动映射
-                logger.warning('Dropping %d undecodable audio stream(s): %s', dropped, self.path)
-                mapping = ['-map', '0:v:0']
-                for index in decodable_audio:
-                    mapping += ['-map', f'0:a:{index}']
-                audio_args = mapping + audio_args
+
+        streams = self.metadata.get('streams') or []
+        plan = _plan_compress_streams(streams, self.decodable_audio_indexes, len(self.audio_streams), self.path, is_mp4)
+        video_stream = plan['video_stream']
+
+        # 色彩 / HDR 静态元数据: 显式传 x265, 不靠"ffmpeg 会继承"这个默认行为
+        x265_params = 'aq-mode=3:no-sao=1'
+        colour_params = _x265_colour_params(video_stream)
+        if colour_params:
+            x265_params += ':' + ':'.join(colour_params)
+
+        # mdta 自定义键 (iPhone 的 location / make / software ...) 要 use_metadata_tags 才写进 mp4;
+        # 但 ffmpeg 9.1 的 mp4 muxer 在这个 flag 下会把 attached_pic 整条丢掉 (png/jpg 实测都丢),
+        # 所以有封面时宁可留封面
+        use_mdta = is_mp4 and not plan['attached_pics']
+        if is_mp4 and plan['attached_pics']:
+            logger.warning(
+                'Cover art present: skipping use_metadata_tags to keep the cover '
+                '(custom mdta keys such as com.apple.quicktime.* will be dropped): %s',
+                self.path,
+            )
 
         command.extend(
             [
-                # Change FPS
-                '-r',
+                *plan['mapping'],
+                # 元信息: 标签与章节原样搬
+                '-map_metadata',
+                '0',
+                '-map_chapters',
+                '0',
+                *(['-movflags', '+use_metadata_tags'] if use_mdta else []),
+                # Change FPS (限定 v:0: 无限定会被封面 copy 流拒绝)
+                '-r:v:0',
                 str(fps),
-                # More faster, but more bigger size.
-                # '-vcodec', 'libx264',
-                # More smaller size, but more time, more CPU usage.
-                # Option parameter crf 0-51, 0 is lossless, 23 is default, and 51 is worst quality possible.
-                # -preset: ultrafast, superfast, veryfast, faster, fast, medium(default), slow, slower,
-                # veryslow, placebo
-                # '-vcodec', vcodec,
+                # 默认 copy, 再按流覆盖 (后面的选项覆盖前面的): 封面/字幕/未动的流不会被 libx265 重编码
+                '-c',
+                'copy',
                 '-c:v',
                 vcodec,
                 '-preset',
                 preset,
-                # Use RGBA pixel format to keep transparency
-                # '-pix_fmt', 'rgba',
-                # 10-bit 提升压缩效率 (~5-10% 同视觉质量下体积减少)
-                # Ensure that the output video has a preview image
-                '-tag:v',
-                'hvc1',
-                '-pix_fmt',
+                *(['-tag:v:0', 'hvc1'] if is_mp4 else []),
+                # 限定 v:0: 同样是因为封面那条 copy 流
+                '-pix_fmt:v:0',
                 'yuv420p10le',
-                # x265 调优参数: 自适应量化 + 关闭 SAO 滤波器
+                # x265 调优参数: 自适应量化 + 关闭 SAO 滤波器 (+ 色彩/HDR)
                 '-x265-params',
-                'aq-mode=3:no-sao=1',
-                # 音频参数/映射由 decodable_audio_indexes 决定 (见上)
-                *audio_args,
-                # crf 0-51, 0 is lossless, 23 is default, and 51 is worst quality possible
-                # '-crf', '24',
-                # '-avoid_negative_ts', 'make_zero',
+                x265_params,
+                # 音频/字幕/封面参数由 _plan_compress_streams 决定 (见上)
+                *plan['audio_args'],
+                *plan['subtitle_args'],
+                *plan['cover_args'],
                 new_file_path,
             ]
         )

@@ -6,7 +6,7 @@ import threading
 import time
 from typing import Any, Callable
 
-from utils import exceptions
+from utils import exceptions, file
 from utils.command import CommandExecutor
 from utils.response import Result, ResultStatus
 
@@ -87,6 +87,10 @@ def execute(fn: Callable[..., Any]) -> Callable[..., Any]:
             )
         else:
             result = CommandExecutor.run(command, getattr(self, 'monitor', None), timeout=timeout)
+        # 产物是 ffmpeg 新写的文件: Finder 里的 Modified / Where from / 标签 全靠这一步带回
+        source_path = getattr(media, 'path', None)
+        if new_file_path and source_path and source_path != new_file_path:
+            file.preserve_file_metadata(source_path, new_file_path)
         return {'media': media, 'new_file_path': new_file_path, 'result': result}
 
     return wrap

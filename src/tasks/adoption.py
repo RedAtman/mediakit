@@ -66,6 +66,8 @@ def settle(task, ok: bool):
         return
 
     if ok:
+        # 被收养的任务跨过了 daemon 重启: 原进程没来得及拷产物文件的时间戳/xattr
+        file.preserve_file_metadata(task.input_path, task.output_path)
         try:
             file.soft_remove(task.input_path)
         except OSError as err:

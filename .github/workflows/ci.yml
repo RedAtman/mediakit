@@ -47,7 +47,9 @@ jobs:
           python-version: '3.14'
       - name: Install dependencies
         run: uv sync --frozen
-      # ffmpeg is not installed: every test that would invoke it mocks
-      # utils.decorator.CommandExecutor.run, so the suite stays hermetic.
+      # ffmpeg is not installed: most tests mock CommandExecutor.run.
+      # test_compress_metadata.py's real-ffmpeg test is skipif-guarded, so it
+      # is skipped here and only runs on a machine with ffmpeg (a green CI
+      # says nothing about metadata preservation).
       - name: Run tests
         run: uv run pytest -q
