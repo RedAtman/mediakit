@@ -3,8 +3,8 @@
 策略:
 - 容器标签: -map_metadata 0; mdta 自定义键 (iPhone 的 com.apple.quicktime.*) 还要
   -movflags use_metadata_tags. 章节: -map_chapters 0.
-- 流: 主视频 + 可解码音轨 + 文本字幕 (mov_text) + 封面图 (copy). 位图字幕 / 数据流
-  (mebx) / 附件 搬不进 mp4 -> 丢弃并记一行 WARNING.
+- 流: 主视频 + 可解码音轨 + 文本字幕 (mp4 转 mov_text, 其它容器 copy) + 封面图 (copy).
+  位图字幕 / 数据流 (mebx) / 附件 / 多余的非封面视频流 -> 丢弃并记一行 WARNING.
 - 色彩与 HDR 静态元数据: 走 x265-params (本机 ffmpeg 9.1 的 -color_primaries/-color_trc 开关
   对 libx265 不生效).
 - 文件系统层 (mtime + xattr 白名单) 见 utils/file.py::preserve_file_metadata.
@@ -150,8 +150,40 @@ class TestMetadataFlags(TestCase):
     def test_no_main_video_cover_is_reported_as_dropped(self):
         cover = {'index': 1, 'codec_type': 'video', 'codec_name': 'mjpeg', 'disposition': {'attached_pic': 1}}
         with mock.patch('base.video.logger') as logger:
-            _command([AUDIO, cover])
+            command = _command([AUDIO, cover])  # 真实 resolution 会抛错, 能跑到这里就证明没误读
+        assert '-filter:v:0' not in command
         assert any('attached_pic:no-main-video' in str(c) for c in logger.warning.call_args_list)
+
+    def test_second_main_video_stream_is_reported_as_dropped(self):
+        other = {**VIDEO, 'index': 2}
+        with mock.patch('base.video.logger') as logger:
+            command = _command([VIDEO, other, AUDIO])
+        maps = [command[i + 1] for i, part in enumerate(command) if part == '-map']
+        assert maps == ['0:V:0?', '0:a:0']
+        msgs = [str(c) for c in logger.warning.call_args_list]
+        assert any('video:2' in m and 'not mapped' in m for m in msgs), msgs
+
+    def test_attachment_and_other_text_subtitle_codecs_are_handled(self):
+        with mock.patch('base.video.logger') as logger:
+            command = _command(
+                [
+                    VIDEO,
+                    AUDIO,
+                    {'index': 2, 'codec_type': 'subtitle', 'codec_name': 'ssa'},
+                    {'index': 3, 'codec_type': 'subtitle', 'codec_name': 'webvtt'},
+                    {'index': 4, 'codec_type': 'attachment', 'codec_name': 'ttf'},
+                ]
+            )
+        maps = [command[i + 1] for i, part in enumerate(command) if part == '-map']
+        assert maps == ['0:V:0?', '0:a:0', '0:s:0', '0:s:1']
+        msgs = [str(c) for c in logger.warning.call_args_list]
+        assert any('attachment:ttf' in m for m in msgs), msgs
+
+    def test_mov_and_m4v_extensions_are_treated_as_mp4_family(self):
+        for ext in ('mov', 'm4v'):
+            command = _command([VIDEO, AUDIO], ext=ext)
+            assert _flag_value(command, '-movflags') == '+use_metadata_tags'
+            assert _flag_value(command, '-tag:v:0') == 'hvc1'
 
     def test_resolution_ignores_cover_art_before_the_main_video(self):
         """封面可能排在主视频前面且尺寸很小, 拿它算缩放就会错."""

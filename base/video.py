@@ -158,6 +158,15 @@ def _plan_compress_streams(
     dropped += [
         f'attachment:{s.get("codec_name") or "unknown"}' for s in streams if s.get('codec_type') == 'attachment'
     ]
+    # 只映射第一条非封面视频流 (0:V:0); 多余的主视频流以前靠 ffmpeg 自动选流选"最佳", 现在
+    # 会丢, 至少要报出来
+    dropped += [
+        f'video:{s.get("index")}'
+        for s in streams
+        if s.get('codec_type') == 'video'
+        and not (s.get('disposition') or {}).get('attached_pic')
+        and s is not video_stream
+    ]
 
     # 流映射: 显式列出要搬的流 (给了 -map 之后 ffmpeg 就不再自动选流)
     mapping = ['-map', '0:V:0?']
@@ -202,7 +211,7 @@ def _plan_compress_streams(
         attached_pics = []
 
     if dropped:
-        logger.warning('Dropping stream(s) the container cannot carry (%s): %s', ', '.join(sorted(set(dropped))), path)
+        logger.warning('Dropping stream(s) not mapped (%s): %s', ', '.join(sorted(set(dropped))), path)
 
     return {
         'video_stream': video_stream,
