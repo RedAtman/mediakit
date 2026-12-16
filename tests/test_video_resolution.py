@@ -35,16 +35,10 @@ class TestCompressCommand(TestCase):
         video = object.__new__(Video)
         video.path = '/tmp/src.mp4'
         metadata = {'streams': [{'index': 0, 'codec_type': 'video', 'codec_name': 'h264'}, *audio_streams]}
+        # audio_streams / decodable_audio_indexes 不 mock: 让真实的相对音轨序号计算也走一遍
         with (
             mock.patch.object(Video, 'resolution', new_callable=mock.PropertyMock, return_value=source_wh),
-            mock.patch.object(Video, 'audio_streams', new_callable=mock.PropertyMock, return_value=audio_streams),
             mock.patch.object(BaseMedia, 'metadata', new_callable=mock.PropertyMock, return_value=metadata),
-            mock.patch.object(
-                Video,
-                'decodable_audio_indexes',
-                new_callable=mock.PropertyMock,
-                return_value=[i for i, s in enumerate(audio_streams) if s.get('codec_name')],
-            ),
             mock.patch.object(Video, 'create_file_path', return_value='/tmp/out.mp4'),
             mock.patch('utils.decorator.CommandExecutor.run', return_value='done') as run,
         ):

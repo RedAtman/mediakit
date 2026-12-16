@@ -129,7 +129,7 @@ class TestMetadataFlags(TestCase):
             command = _command([cover, main, audio])
         x265 = _flag_value(command, '-x265-params')
         assert 'colorprim=bt2020' in x265 and 'transfer=arib-std-b67' in x265
-        # 封面用输入绝对流号映射，并排在主视频之后 (输出 v:1)
+        # 封面用输入绝对流号映射, 并排在主视频之后 (输出 v:1)
         maps = [command[i + 1] for i, part in enumerate(command) if part == '-map']
         assert maps == ['0:V:0?', '0:a:0', '0:0']
 
@@ -381,13 +381,14 @@ def test_execute_copies_file_metadata_after_a_successful_run(tmp_path):
 
 
 def _ffmpeg_available() -> bool:
-    return shutil.which('ffmpeg') is not None and shutil.which('ffprobe') is not None
+    """跳过的依据必须是命令真正要调用的那些二进制 (BaseMedia._FFMPEG_BIN / _FFPROBE_BIN)."""
+    return shutil.which(BaseMedia._FFMPEG_BIN) is not None and shutil.which(BaseMedia._FFPROBE_BIN) is not None
 
 
-@pytest.mark.skipif(not _ffmpeg_available(), reason='ffmpeg not installed (CI mocks it)')
+@pytest.mark.skipif(not _ffmpeg_available(), reason='ffmpeg/ffprobe not installed')
 def test_real_ffmpeg_keeps_tags_chapters_subtitles_and_colour(tmp_path):
     """真的跑一遍: 源带 title / 自定义 mdta 键 / 章节 / 文本字幕 / HLG 色彩 -> 产物全在."""
-    ffmpeg, ffprobe = shutil.which('ffmpeg'), shutil.which('ffprobe')
+    ffmpeg, ffprobe = shutil.which(BaseMedia._FFMPEG_BIN), shutil.which(BaseMedia._FFPROBE_BIN)
     assert ffmpeg and ffprobe
     src = tmp_path / 'in.mp4'
     srt = tmp_path / 's.srt'
@@ -483,10 +484,10 @@ def test_real_ffmpeg_keeps_tags_chapters_subtitles_and_colour(tmp_path):
     assert video_out.get('color_transfer') == 'arib-std-b67'
 
 
-@pytest.mark.skipif(not _ffmpeg_available(), reason='ffmpeg not installed (CI mocks it)')
+@pytest.mark.skipif(not _ffmpeg_available(), reason='ffmpeg/ffprobe not installed')
 def test_real_ffmpeg_scales_with_cover_art_present(tmp_path):
     """源带封面且需要缩小时不能报 Filtering and streamcopy cannot be used together."""
-    ffmpeg, ffprobe = shutil.which('ffmpeg'), shutil.which('ffprobe')
+    ffmpeg, ffprobe = shutil.which(BaseMedia._FFMPEG_BIN), shutil.which(BaseMedia._FFPROBE_BIN)
     assert ffmpeg and ffprobe
     src = tmp_path / 'in.mp4'
     cover = tmp_path / 'cover.png'
@@ -559,3 +560,75 @@ def test_real_ffmpeg_scales_with_cover_art_present(tmp_path):
     assert (main['codec_name'], main['width'], main['height']) == ('hevc', 320, 240)
     cover_out = next(s for s in streams if (s.get('disposition') or {}).get('attached_pic'))
     assert cover_out['codec_name'] == 'png'
+
+
+@pytest.mark.skipif(not _ffmpeg_available(), reason='ffmpeg/ffprobe not installed')
+def test_real_ffmpeg_accepts_pq_mastering_display_and_max_cll(tmp_path):
+    """PQ HDR10 的 master-display / max-cll 必须真的被 x265 接受: 光比对字符串证明不了."""
+    ffmpeg, ffprobe = shutil.which(BaseMedia._FFMPEG_BIN), shutil.which(BaseMedia._FFPROBE_BIN)
+    assert ffmpeg and ffprobe
+    src = tmp_path / 'pq.mp4'
+    subprocess.run(
+        [
+            ffmpeg,
+            '-v',
+            'error',
+            '-y',
+            '-f',
+            'lavfi',
+            '-i',
+            'testsrc2=s=160x120:d=1',
+            '-c:v',
+            'libx265',
+            '-preset',
+            'ultrafast',
+            '-pix_fmt',
+            'yuv420p10le',
+            '-x265-params',
+            'colorprim=bt2020:transfer=smpte2084:colormatrix=bt2020nc',
+            str(src),
+        ],
+        check=True,
+    )
+    metadata = Video.get_metadata(str(src))
+    main = next(s for s in metadata['streams'] if s['codec_type'] == 'video')
+    main['side_data_list'] = [
+        {
+            'side_data_type': 'Mastering display metadata',
+            'green_x': '13250/50000',
+            'green_y': '34500/50000',
+            'blue_x': '7500/50000',
+            'blue_y': '3000/50000',
+            'red_x': '34000/50000',
+            'red_y': '16000/50000',
+            'white_point_x': '15635/50000',
+            'white_point_y': '16450/50000',
+            'max_luminance': '10000000/10000',
+            'min_luminance': '1/10000',
+        },
+        {'side_data_type': 'Content light level metadata', 'max_content': 1000, 'max_average': 400},
+    ]
+    video = object.__new__(Video)
+    video.path = str(src)
+    out = tmp_path / 'out.mp4'
+    with (
+        mock.patch.object(BaseMedia, 'metadata', new_callable=mock.PropertyMock, return_value=metadata),
+        mock.patch.object(Video, 'create_file_path', return_value=str(out)),
+        mock.patch('utils.decorator.CommandExecutor.run', return_value='') as run,
+    ):
+        video.compress(resolution='HD', fps=24)
+    command = run.call_args[0][0]
+    x265 = command[command.index('-x265-params') + 1]
+    assert 'master-display=' in x265 and 'max-cll=1000,400' in x265
+    subprocess.run(command, check=True)  # x265 不认这些参数就会非零退出, 测试变红
+    probed = json.loads(
+        subprocess.run(
+            [ffprobe, '-v', 'error', '-show_streams', '-of', 'json', str(out)],
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout
+    )
+    v = next(s for s in probed['streams'] if s['codec_type'] == 'video')
+    assert v.get('color_transfer') == 'smpte2084'
+    assert v.get('color_primaries') == 'bt2020'

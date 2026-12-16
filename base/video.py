@@ -617,17 +617,14 @@ class Video(BaseMedia, MixinMediaTranscriber):
     @decorator.timer
     @decorator.execute
     def compress(self, ext: str = 'mp4', resolution=None, fps=None):
-        """Push the compression lever further by increasing the CRF value — add, say, 4 or 6,
-        since a reasonable range for H.265 may be 24 to 30. Note that lower CRF values correspond
-        to higher bitrates, and hence produce higher quality videos.
+        """把视频重新编码成 libx265 (10-bit) 的体积优化版本, 并保留源元信息.
 
         :param resolution: 目标分辨率, 接受 VideoResolution 成员 / 枚举名 (HD/FHD/UHD...) / '1920x1080';
-            None 时取 CONFIG.COMPRESS_RESOLUTION 兜底值
+            None 时取 CONFIG.COMPRESS_RESOLUTION 兜底值. 只缩不放
         :param fps: 输出帧率, None 时取 CONFIG.COMPRESS_FPS 兜底值
+        :param ext: 输出容器扩展名 (默认 mp4; 其它容器用 -c:s copy 且不加 hvc1 tag)
 
-        -c:v: libx264, libx265, qtrle, libvpx, libvpx-vp9
-        hardware acceleration:
-        -c:v: hevc_videotoolbox, h264_videotoolbox
+        流选择 / 丢弃策略见 `_plan_compress_streams`, 色彩与 HDR 静态元数据见 `_x265_colour_params`.
         """
         # 兜底值来自 CONFIG (可 env/.env 覆盖), CLI 显式传入时以 CLI 为准
         resolution = VideoResolution.parse(resolution if resolution is not None else CONFIG.COMPRESS_RESOLUTION)
