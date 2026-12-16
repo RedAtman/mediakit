@@ -639,31 +639,34 @@ class Video(BaseMedia, MixinMediaTranscriber):
 
         is_mp4 = ext.lower() in _MP4_FAMILY_EXTS
 
-        # Change resolution if needed
-        width, height = self.resolution
-        if resolution.width >= width:
-            pass
-        elif resolution.pixels >= (width * height):
-            pass
-        else:
-            # 用 scale 保持原始长宽比, 而非 -s 强制目标 WxH (会拉伸/裁剪, 破坏竖屏等非 16:9 视频)
-            # force_original_aspect_ratio=decrease 只缩小不放大, 第二个 scale 保证宽高为偶数 (x265 硬性要求)
-            # 必须限定在 v:0: 无限定的 -vf 会被挂到封面图那条 copy 流上, ffmpeg 报
-            # "Filtering and streamcopy cannot be used together" 整个任务失败 (实测)
-            command.extend(
-                [
-                    '-filter:v:0',
-                    f'scale={resolution.width}:{resolution.height}:'
-                    'force_original_aspect_ratio=decrease,scale=trunc(iw/2)*2:trunc(ih/2)*2',
-                ]
-            )
-
-        suffix, vcodec, preset = 'compress', 'libx265', 'slow'
-        new_file_path = self.create_file_path(self.path, suffix=f'[{suffix}.{vcodec}.{preset}]', ext=ext)
-
+        # 流规划必须在 resolution 之前: 只有音频 + 封面 (没有主视频) 的输入 self.resolution 会抛
+        # ValueError, 而那一类要走"不映射封面"的兼容路径, 不能因为读分辨率而失败.
         streams = self.metadata.get('streams') or []
         plan = _plan_compress_streams(streams, self.decodable_audio_indexes, len(self.audio_streams), self.path, is_mp4)
         video_stream = plan['video_stream']
+
+        # Change resolution if needed
+        if video_stream:
+            width, height = self.resolution
+            if resolution.width >= width:
+                pass
+            elif resolution.pixels >= (width * height):
+                pass
+            else:
+                # 用 scale 保持原始长宽比, 而非 -s 强制目标 WxH (会拉伸/裁剪, 破坏竖屏等非 16:9 视频)
+                # force_original_aspect_ratio=decrease 只缩小不放大, 第二个 scale 保证宽高为偶数 (x265 硬性要求)
+                # 必须限定在 v:0: 无限定的 -vf 会被挂到封面图那条 copy 流上, ffmpeg 报
+                # "Filtering and streamcopy cannot be used together" 整个任务失败 (实测)
+                command.extend(
+                    [
+                        '-filter:v:0',
+                        f'scale={resolution.width}:{resolution.height}:'
+                        'force_original_aspect_ratio=decrease,scale=trunc(iw/2)*2:trunc(ih/2)*2',
+                    ]
+                )
+
+        suffix, vcodec, preset = 'compress', 'libx265', 'slow'
+        new_file_path = self.create_file_path(self.path, suffix=f'[{suffix}.{vcodec}.{preset}]', ext=ext)
 
         # 色彩 / HDR 静态元数据: 显式传 x265, 不靠"ffmpeg 会继承"这个默认行为
         x265_params = 'aq-mode=3:no-sao=1'

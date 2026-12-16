@@ -22,7 +22,7 @@ import pytest
 from base.media import BaseMedia
 from base.video import Video, _x265_colour_params
 
-VIDEO = {'index': 0, 'codec_type': 'video', 'codec_name': 'h264'}
+VIDEO = {'index': 0, 'codec_type': 'video', 'codec_name': 'h264', 'width': 640, 'height': 480}
 AUDIO = {'index': 1, 'codec_type': 'audio', 'codec_name': 'aac'}
 
 
@@ -31,7 +31,7 @@ def _command(streams, ext='mp4', **kwargs):
     video.path = '/tmp/src.mp4'
     metadata = {'streams': streams}
     with (
-        mock.patch.object(Video, 'resolution', new_callable=mock.PropertyMock, return_value=(640, 480)),
+        # 不 mock resolution: 走真实的属性, 没有主视频的输入如果误读分辨率会真的报错
         mock.patch.object(BaseMedia, 'metadata', new_callable=mock.PropertyMock, return_value=metadata),
         mock.patch.object(Video, 'create_file_path', return_value=f'/tmp/out.{ext}'),
         mock.patch('utils.decorator.CommandExecutor.run', return_value='') as run,
