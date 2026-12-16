@@ -37,5 +37,5 @@ utils/
 
 ## ANTI-PATTERNS
 - **Layer Violation**: `utils/progress.py` imports `src.models` at module bottom—do NOT replicate.
-- **Direct Subprocess**: Avoid `subprocess.run` directly; use `utils.command`.
+- **Direct Subprocess**: Avoid `subprocess.run` directly; use `utils.command`. Exception: `utils/file.py`'s macOS xattr calls use `subprocess.run` directly because `utils/command.py` already imports `utils.file` (routing through `CommandExecutor` would be a circular import, and `xattr -px`'s non-zero exit is an expected branch, not a failure).
 - **Circular Imports**: Do not import from `base/` or `src/` (except the `progress.py` exception).

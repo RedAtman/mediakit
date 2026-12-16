@@ -345,7 +345,9 @@ def test_other_platforms_only_copy_mtime(tmp_path, monkeypatch):
 
     called = []
     monkeypatch.setattr(file_mod.sys, 'platform', 'win32')
-    monkeypatch.setattr(file_mod, '_copy_xattrs', lambda *_: called.append(1), raising=False)
+    monkeypatch.setattr(file_mod.subprocess, 'run', lambda *a, **k: called.append('subprocess'))
+    monkeypatch.setattr(file_mod.os, 'getxattr', lambda *a, **k: called.append('getxattr'), raising=False)
+    monkeypatch.setattr(file_mod.os, 'setxattr', lambda *a, **k: called.append('setxattr'), raising=False)
 
     file_mod.preserve_file_metadata(str(source), str(target))
 

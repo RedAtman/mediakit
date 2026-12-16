@@ -67,11 +67,8 @@ def preserve_file_metadata(source: str, target: str) -> None:
         os.utime(target, (stat.st_atime, stat.st_mtime))
     except OSError as err:
         logger.warning('Cannot copy timestamps from %s to %s: %s', source, target, err)
-    if sys.platform not in ('darwin',) and not sys.platform.startswith('linux'):
-        # Windows 没有 POSIX xattr (NTFS 的 Zone.Identifier 是"来自互联网"的安全标记,
-        # 和 macOS quarantine 一样故意不拷); 只保 mtime.
-        return
-    # 整个 xattr 段都要自己吞异常: 调用方在编码成功路径上, 拷不上属性不应该把任务变成失败
+    # 整个 xattr 段都要自己吞异常: 调用方在编码成功路径上, 拷不上属性不应该把任务变成失败.
+    # 平台分派在 _copy_xattrs 里 (Windows 只保 mtime)
     try:
         _copy_xattrs(source, target)
     except OSError as err:
@@ -83,7 +80,8 @@ def _copy_xattrs(source: str, target: str) -> None:
 
     macOS 的 Python 没有 os.getxattr/os.setxattr, 走 /usr/bin/xattr CLI (hex 传输);
     Linux 有 os.getxattr/os.setxattr, 直接用, 不支持 user xattr 的文件系统静默跳过.
-    其他平台 (Windows 无 POSIX xattr) 什么也不做.
+    其他平台 (Windows 无 POSIX xattr) 什么也不做: NTFS 的 Zone.Identifier 是"来自互联网"
+    的安全标记, 和 macOS quarantine 一样故意不拷.
     """
     if sys.platform == 'darwin':
         for name in _MACOS_XATTR_WHITELIST:
