@@ -34,11 +34,14 @@ def _report_write_failure(err: BaseException) -> None:
     if now - _last_failure_warn_at < _FAILURE_WARN_INTERVAL:
         return
     _last_failure_warn_at = now
-    logger.warning(
-        'Storage not writable (%d failure(s) since last report): %s; progress updates paused, encoding continues',
-        _failure_count,
-        one_line(err),
-    )
+    try:
+        logger.warning(
+            'Storage not writable (%d failure(s) since last report): %s; progress updates paused, encoding continues',
+            _failure_count,
+            one_line(err),
+        )
+    except Exception:  # noqa: BLE001 — 上报失败 (如 EMFILE 下日志 filter/handler 抛错) 不得杀死监视线程
+        return
     _failure_count = 0
 
 

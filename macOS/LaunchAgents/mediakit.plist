@@ -75,5 +75,16 @@
 
     <key>ProcessType</key>
     <string>Standard</string>
+
+    <!--
+      FSEvents costs ~11 fds per watched folder (231 folders -> ~2554 fds), the
+      launchd default soft limit (2560) leaves no headroom -> EMFILE. cli.py also
+      raises RLIMIT_NOFILE at startup; this is the launchd-level fallback.
+    -->
+    <key>SoftResourceLimits</key>
+    <dict>
+        <key>NumberOfFiles</key>
+        <integer>10240</integer>
+    </dict>
 </dict>
 </plist>

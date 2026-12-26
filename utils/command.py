@@ -4,6 +4,7 @@ import shutil
 import subprocess
 import sys
 import threading
+import time
 from typing import IO, List, Optional, Sequence, Type, Union
 
 from config import CONFIG
@@ -36,6 +37,10 @@ def _progress_to_file(command: List[str], progress_path: str) -> List[str]:
 
 
 class ProgressMonitor:
+    # 写进度失败 (磁盘满 / DB 打不开) 会按帧持续发生: 每帧一条会淹没日志, 不打就完全不可见.
+    # 限流到每 60 秒一条, 状态挂在实例上 (每个 monitor/任务各自计数).
+    _FAILURE_WARN_INTERVAL = 60.0
+
     def __init__(self, parser_class: Type[BaseStdoutParser], progress_list: Sequence[BaseProgress]) -> None:
         if not issubclass(parser_class, BaseStdoutParser):
             raise TypeError(f'parser_class must be BaseStdoutParser. but got {type(parser_class)}')
@@ -45,12 +50,41 @@ class ProgressMonitor:
         if not all(isinstance(progress, BaseProgress) for progress in progress_list):
             raise TypeError(f'All progress in progress_list must be BaseProgress. but got {progress_list}')
         self.progress_list = progress_list
+        self._failure_count = 0
+        self._suppressed_count = 0
+        self._last_failure_warn_at = -1e9
+
+    def _report_progress_failure(self, progress: BaseProgress, err: BaseException) -> None:
+        self._failure_count += 1
+        now = time.monotonic()
+        if now - self._last_failure_warn_at < self._FAILURE_WARN_INTERVAL:
+            self._suppressed_count += 1
+            return
+        self._last_failure_warn_at = now
+        failures, suppressed = self._failure_count, self._suppressed_count
+        self._failure_count = 0
+        self._suppressed_count = 0
+        try:
+            logger.warning(
+                'Progress update failed for %s (%d failure(s), %d suppressed since last report): %s',
+                type(progress).__name__,
+                failures,
+                suppressed,
+                one_line(err),
+            )
+        except Exception:  # noqa: BLE001 — 日志链路自身也可能在 EMFILE 下失败
+            pass
 
     def run(self, stdout: IO[str]):
         parser = self.parser_class(stdout)
         for current in parser.parse():
             for progress in self.progress_list:
-                progress.current = current
+                try:
+                    progress.current = current
+                except Exception as err:  # noqa: BLE001 — 一个进度后端出错不能杀掉读取循环
+                    # 以前这里任何异常都会穿出 monitor.run 终止进度线程 (2026-12-25
+                    # EMFILE 冻结 DB 进度数小时, 编码仍在跑); 瞬时故障后下一帧会自然续上.
+                    self._report_progress_failure(progress, err)
 
 
 class CommandExecutor:
@@ -232,9 +266,12 @@ class CommandExecutor:
                             # 典型: 磁盘满 -> update_state 抛错 -> 穿透到这里的读取循环.
                             # 本进程仍是父进程, wait() 照样能拿到真实退出码, 所以只需
                             # 放弃"读进度", 继续等进程结束.
-                            logger.exception(
-                                'Progress monitoring failed for task %s; waiting for the process anyway', key
-                            )
+                            try:
+                                logger.exception(
+                                    'Progress monitoring failed for task %s; waiting for the process anyway', key
+                                )
+                            except Exception:  # noqa: BLE001 — EMFILE 下日志也可能抛; 不能替代/盖过原异常
+                                pass
                         finally:
                             follower.close()
                     process.wait(timeout=timeout)
@@ -260,11 +297,14 @@ class CommandExecutor:
                             # 存储不可写: 保留登记让下次启动结账, 而不是从 finally 里
                             # 抛出把已完成的任务也判成失败 (与 adoption.settle 同口径).
                             # 这里故意不认具体异常类型: utils 不该知道 src 用 SQLAlchemy.
-                            logger.warning(
-                                'Cannot clear the registration of task %s (%s); keeping it for the next start',
-                                key,
-                                one_line(err),
-                            )
+                            try:
+                                logger.warning(
+                                    'Cannot clear the registration of task %s (%s); keeping it for the next start',
+                                    key,
+                                    one_line(err),
+                                )
+                            except Exception:  # noqa: BLE001 — EMFILE 下日志也可能抛; 不能从 finally 盖过任务结果
+                                pass
 
     @staticmethod
     def pipe_execute(command: Union[List[str], str]):

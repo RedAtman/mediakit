@@ -189,3 +189,17 @@ class ForgetFailureTest(unittest.TestCase):
 
         self.assertEqual(result, '', '任务本身应当正常返回 (returncode 0)')
         hooks.forget.assert_called_once_with(self.KEY)
+
+    def test_forget_and_logging_failure_are_both_swallowed(self):
+        hooks = mock.Mock()
+        hooks.forget.side_effect = OSError(24, 'Too many open files')
+        CommandExecutor.task_hooks = hooks
+
+        with (
+            mock.patch.object(CommandExecutor, 'task_dir', side_effect=tempfile.mkdtemp),
+            mock.patch('utils.command.logger.warning', side_effect=OSError(24, 'Too many open files')),
+        ):
+            result = CommandExecutor.run_detached(['/bin/sh', '-c', 'true'], None, self.KEY, '/tmp/i', '/tmp/o')
+
+        self.assertEqual(result, '')
+        hooks.forget.assert_called_once_with(self.KEY)

@@ -49,10 +49,20 @@ class BaseEngine(abc.ABC):
         try:
             yield session
         except Exception as err:
-            logger.warning('session.rollback()')
-            session.rollback()
-            logger.error(err)
-            # 先回滚、再把原错误记下来, 然后才诊断 (诊断只负责补充现场, 不承诺不抛错).
+            # 先回滚再打日志: EMFILE 下日志链路 (filter/handler) 本身也可能抛 OSError,
+            # 先 logger.warning 会把 rollback 和诊断全部跳过 (2026-12-25 实测).
+            try:
+                session.rollback()
+            except Exception:
+                pass
+            try:
+                logger.warning('session.rollback()')
+            except Exception:  # noqa: BLE001 — 日志失败不能顶掉原错误
+                pass
+            try:
+                logger.error(err)
+            except Exception:  # noqa: BLE001
+                pass
             # 只诊断像存储故障的错误 (SQLAlchemyError/OSError): 行被删掉 (MediaRowMissing,
             # 是 LookupError) 也走这条路径, 那时 "目录不可写" 是假线索. 用类型判断而不是
             # 只看 .orig, 因为连接池等超时 (sqlalchemy.exc.TimeoutError) 没有 .orig.
@@ -60,7 +70,10 @@ class BaseEngine(abc.ABC):
                 # 只在失败路径执行: 游标卡住的原因 (SQLITE_CANTOPEN? 瞬时 EMFILE? 目录不可写?)
                 # 必须能在一次日志里看出来 —— 2026-12-08 的两次 "unable to open database file"
                 # 至今没有首因, 就是因为现场什么都没记
-                self._log_storage_diagnosis(err)
+                try:
+                    self._log_storage_diagnosis(err)
+                except Exception:  # noqa: BLE001 — 诊断只补充现场, 不得覆盖原错误
+                    pass
             raise err
         finally:
             session.close()
@@ -74,7 +87,9 @@ class BaseEngine(abc.ABC):
         except OSError:
             open_fds = -1
         path = self.database.split('sqlite:///', 1)[-1]
-        directory = os.path.dirname(os.path.abspath(path))
+        # 不要用 os.path.abspath: 相对路径会调 os.getcwd() (macOS 上要 fd),
+        # 而这里正是 EMFILE 的诊断路径, 不能因诊断自己再抛一次.
+        directory = os.path.dirname(path) or '.'
         logger.warning(
             'Storage diagnosis: %s on %s (file exists=%s, dir writable=%s, open_fds=%d, limit=%s)',
             code,

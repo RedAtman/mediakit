@@ -12,6 +12,14 @@ __all__ = ['RelativePathFilter', 'RelPathFilter', 'JsonFilter', 'ColorFilter', '
 
 logger = logging.getLogger(__name__)
 
+# 模块加载时缓存 cwd: EMFILE 下 os.getcwd() 在 macOS 上要 open('.') 占一个 fd,
+# 每次写日志都临时取 cwd 会把日志链路变成 fd 耗尽时的二次故障源.
+# cwd 已删除/不可访问时模块导入也不能崩, 退回 None (绝对路径只原样输出).
+try:
+    _CWD: str | None = os.getcwd()
+except OSError:
+    _CWD = None
+
 
 class RelativePathFilter(logging.Filter):
     def filter(self, record):
@@ -29,8 +37,17 @@ class RelativePathFilter(logging.Filter):
 
 class RelPathFilter(logging.Filter):
     def filter(self, record: logging.LogRecord):
-        # record.relpath = record.pathname.replace(f'{BASE_DIR}/', '', 1)
-        record.relpath = os.path.relpath(record.pathname)
+        pathname = record.pathname
+        try:
+            # frozen bundle 里的 co_filename 可能是相对路径; 直接调
+            # os.path.relpath(pathname) 会对相对路径调 abspath -> os.getcwd(),
+            # 在 fd 耗尽时让这次日志自己抛 OSError, 把真正的错误上报全部吞掉.
+            if os.path.isabs(pathname):
+                record.relpath = pathname if _CWD is None else os.path.relpath(pathname, _CWD)
+            else:
+                record.relpath = os.path.normpath(pathname)
+        except OSError, ValueError:
+            record.relpath = pathname
         return True
 
 

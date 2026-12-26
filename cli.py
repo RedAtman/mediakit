@@ -18,8 +18,30 @@ from utils.cli import create_parser
 
 logger = logging.getLogger()
 
+# FSEvents 每个 watch 实测占 ~11 个 fd (231 个目录 -> 2554 个 fd), 默认软限 2560 没有余量.
+_NOFILE_TARGET = 10240
+
+
+def _raise_nofile_limit(target: int = _NOFILE_TARGET) -> None:
+    """抬升 RLIMIT_NOFILE 软限; 硬限是 unlimited, 失败也不该阻止主流程.
+
+    2026-12-25 因 fd 耗尽 (EMFILE) 出过一次故障: SQLite 开不出连接, 随后日志 filter
+    里的 getcwd 也失败, 进度监视线程被异常终止, DB 进度冻结数小时而 ffmpeg 仍在跑.
+    """
+    try:
+        import resource  # noqa: PLC0415 — Windows 没有 resource, 只在启动时用一次
+
+        soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+        wanted = target if hard == resource.RLIM_INFINITY else min(target, hard)
+        if soft == resource.RLIM_INFINITY or soft >= wanted:
+            return
+        resource.setrlimit(resource.RLIMIT_NOFILE, (wanted, hard))
+    except ImportError, OSError, ValueError:
+        pass
+
 
 def main():
+    _raise_nofile_limit()
     parser = create_parser()
     args = parser.parse_args()
 
