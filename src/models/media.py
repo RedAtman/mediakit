@@ -9,6 +9,7 @@ from sqlalchemy.ext.hybrid import hybrid_property
 from sqlalchemy.orm import declarative_base
 
 from src import schemas
+from src.duplicate_policy import DEFAULT_DUPLICATE_MD5, skip_terminal_duplicate
 from src.models._session import session as model_session
 from src.models._type import MediaParams
 from utils import response
@@ -69,21 +70,34 @@ class Media(Base):
             instance = session.query(cls).filter_by(**kwargs).first()
             return instance
 
+    def is_compress_terminal(self) -> bool:
+        """True when compress reached a terminal state: finished or ignored."""
+        return (self.state or {}).get('compress') in (schemas.StateChoices.finished, schemas.StateChoices.ignored)
+
     @classmethod
-    def get_or_create(cls, **kwargs: Unpack[MediaParams]):
+    def get_or_create(cls, duplicate_policy: str = DEFAULT_DUPLICATE_MD5, **kwargs: Unpack[MediaParams]):
         md5 = kwargs.get('md5')
         if not md5:
             raise ValueError('md5 is required for get_or_create')
         with model_session(Base.metadata) as session:
             instance = session.query(cls).filter_by(md5=md5).first()
             if instance:
-                if instance.state.get('compress') == schemas.StateChoices.finished:
+                terminal = instance.is_compress_terminal()
+                if terminal and skip_terminal_duplicate(duplicate_policy):
+                    # skip: 终态重复项不得改动行 (title/dirname/ext 保持指向原文件)
                     return instance
                 changed = False
                 for key in ('title', 'dirname', 'ext'):
                     if key in kwargs and getattr(instance, key) != kwargs[key]:
                         setattr(instance, key, kwargs[key])
                         changed = True
+                if terminal:
+                    # reprocess: 搬迁行位置的同时重置状态, 避免元数据探测失败/任务未建时
+                    # 留下一个指向未压缩新文件的终态行.
+                    state = dict(instance.state or {})
+                    state['compress'] = schemas.StateChoices.unprocessed
+                    instance.state = schemas.State(**state).dump()
+                    changed = True
                 if changed:
                     instance.updated_at = datetime.utcnow()
                     session.add(instance)

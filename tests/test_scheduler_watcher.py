@@ -623,7 +623,7 @@ class TestWatcherScheduler(TestCase):
         type(mock_media).metadata = mock.PropertyMock(return_value={'streams': []})
         calls = {'n': 0}
 
-        def folder_factory(dirname, media_type='video'):
+        def folder_factory(dirname, media_type='video', duplicate_policy_for=None):
             calls['n'] += 1
             if calls['n'] == 1:
                 raise FileNotFoundError(f'File not found at path: {dirname}')
@@ -716,7 +716,7 @@ class TestWatcherScheduler(TestCase):
         type(bad).metadata = mock.PropertyMock(side_effect=RuntimeError('Unparsable ffprobe output'))
         type(good).metadata = mock.PropertyMock(return_value={'streams': []})
 
-        def media_cls(path):
+        def media_cls(path, duplicate_policy='skip'):
             return bad if path.endswith('bad.mp4') else good
 
         with mock.patch('src.schedulers.watcher.Folder') as mock_folder_cls:

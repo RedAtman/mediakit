@@ -77,10 +77,15 @@ def main():
         from src.config_file import apply_database_path, load_settings
 
         try:
-            apply_database_path(load_settings(args.config))
+            settings = load_settings(args.config)
+            apply_database_path(settings)
         except ConfigError as err:
             # 与下面 core() 的处理器同一个契约: 配置错给一行提示, 不留 traceback
             raise SystemExit(f'config error: {err}') from None
+        if args.action == 'compress' and not args.watch:
+            # 一次性 compress 的 middlewares 不自己读 TOML; 把解析器带进去,
+            # duplicate_md5 的回退/逐目录覆盖才能和 watch 用同一份配置.
+            args._duplicate_resolver = settings.resolver()
 
     if args.watch:
         from src.schedulers.watcher import WatcherScheduler

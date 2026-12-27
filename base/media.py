@@ -12,6 +12,7 @@ from typing import List, Optional, Type
 
 from config import CONFIG
 from src import models
+from src.duplicate_policy import DEFAULT_DUPLICATE_MD5, skip_terminal_duplicate
 from src.progress import MediaStateProgress
 from utils import exceptions
 from utils.command import CommandExecutor, ProgressMonitor
@@ -74,7 +75,7 @@ class BaseMedia:
             return f'File is not media file: {path}'
         return None
 
-    def __init__(self, path: str):
+    def __init__(self, path: str, duplicate_policy: str = DEFAULT_DUPLICATE_MD5):
         super().__init__()
         path = path.strip()
         if not os.path.exists(path):
@@ -84,13 +85,18 @@ class BaseMedia:
             raise exceptions.NotMediaException(101, reason)
         logger.info('BaseMedia: %s', path)
         self.path: str = Path(path).absolute().as_posix()
+        self.duplicate_policy = duplicate_policy
         self.dirname, self.title, self.ext = self.get_file_info(path)
         # title 必须是去掉扩展名的拆分值, 不能是 basename: 带上扩展名会让
         # Media.path 拼成 'clip.mp4.mp4' (不存在的路径), 那些行在重新扫描时
         # 永远找不到文件. 这里与 scan 注册 (src/mixins/db.py) 用同一套拆分值.
         self.model: models.Media = self._MEDIA_CLS.get_or_create(
-            md5=self.md5, title=self.title, dirname=self.dirname, ext=self.ext
+            md5=self.md5, title=self.title, dirname=self.dirname, ext=self.ext, duplicate_policy=duplicate_policy
         )
+        # 终态重复项 + skip 策略: 调用方 (watch/扫描) 据此不建任务, 行也不动.
+        # is True 而不是直接真值: 测试替身 Mock 的属性会返回 truthy Mock.
+        terminal = self.model.is_compress_terminal() if hasattr(self.model, 'is_compress_terminal') else False
+        self.duplicate_skipped = skip_terminal_duplicate(duplicate_policy) and terminal is True
 
     def __repr__(self):
         return f'{self.__class__.__name__}({self.path})'
@@ -159,9 +165,9 @@ class BaseMedia:
             # 文件不在了 / 读不了 ≠ "这不是媒体": 下载中途改名 / 外接卷未挂载 / SMB 抖动 /
             # ACL 受限都会走到这里, 那条路径必须保持可重试 (failed), 不能写进终态 ignored.
             # ponytail: os.access 只查权限位, 不验证能否真读 —— SMB/云盘抖动时 access 通过、
-            # open 失败, 这些文件会落进 ignored 终态. 但两种恢复路径都还在: 内容变了就是新
-            # md5 新行 (下载完成走这条, 自动重新入队); 字节没变只恢复可读性的只能靠 watch
-            # 事件 (任务开跑时 update_state 写回 unprocessed), 一次性扫描不会重试.
+            # open 失败, 这些文件会落进 ignored 终态. 恢复路径: 内容变了就是新 md5 新行
+            # (下载完成走这条, 自动重新入队); 字节没变只恢复可读性时, 默认 duplicate_md5=skip
+            # 会跳过它, 需要 duplicate_md5=reprocess 才会在下一轮扫描/事件重试.
             # 升级路径: 内存里记一轮再落终态 (无需改 schema).
             if not os.path.exists(target) or not os.access(target, os.R_OK):
                 raise

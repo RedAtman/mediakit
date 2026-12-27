@@ -21,7 +21,7 @@ from src.file.debounce import DebounceBuffer
 from src.file.paths import collapse_nested, find_folder_file, parse_folder_file
 from src.file.pid import daemon_pid_path, read_live_pid
 from src.file.stability import FileStabilityTracker
-from utils import exceptions, response
+from utils import exceptions
 from utils.media import MEDIA_CATEGORIES, guess
 
 from .callbacks import mark_compress_outcome
@@ -348,8 +348,9 @@ class WatcherScheduler:
                             folder = Folder(
                                 os.path.dirname(path),
                                 _processing_media_type(self._resolver.media_type_for(path, media_type)),
+                                duplicate_policy_for=self._resolver.duplicate_md5_for,
                             )
-                            media = folder.MEDIA_CLS(path)
+                            media = folder.MEDIA_CLS(path, duplicate_policy=folder.duplicate_policy_for(path))
                         except exceptions.NotMediaException:
                             with self._processing_lock:
                                 self._processing_files.discard(self._normalize_path(path))
@@ -361,6 +362,11 @@ class WatcherScheduler:
                                 self._processing_files.discard(self._normalize_path(path))
                             logger.warning('Cannot build media, skipping for now: %s (%s)', path, err)
                             continue
+                        if getattr(media, 'duplicate_skipped', False) is True:
+                            with self._processing_lock:
+                                self._processing_files.discard(self._normalize_path(path))
+                            logger.info('Skipping %s: md5 already exists in database (duplicate_md5=skip)', path)
+                            continue
                         try:
                             # 扩展名只能粗筛 (._foo.mp4 借了 .mp4 的扩展名); 真正的判定是 ffprobe.
                             # metadata 是 cached_property: 这里探到的结果会被后续 compress 复用,
@@ -371,6 +377,19 @@ class WatcherScheduler:
                                 self._processing_files.discard(self._normalize_path(path))
                             # 同上: 级别与原因由 get_metadata 打过了, 这里只留 trace
                             logger.debug('Not processable media, skipping task: %s (%s)', path, err.msg)
+                            # reprocess 已在构造时把终态行重置为 unprocessed; 探测仍不是媒体时
+                            # 要落回 ignored 终态, 否则行会永远停在可重试的 -1.
+                            from src.schemas import StateChoices
+
+                            state = getattr(getattr(media, 'model', None), 'state', None) or {}
+                            if (
+                                media.duplicate_policy == 'reprocess'
+                                and state.get('compress') == StateChoices.unprocessed
+                            ):
+                                try:
+                                    media.model.update_state('compress', StateChoices.ignored)
+                                except Exception as settle_err:
+                                    logger.warning('Failed to record ignored state for %s: %s', path, settle_err)
                             continue
                         except Exception as err:
                             # 探测报的其他异常 (如 ffprobe 输出解析不出) 不能连累同批文件:
@@ -501,16 +520,19 @@ class WatcherScheduler:
         return running.live_keys()
 
     def _feed_existing(self, path: str, media_type: str, max_workers: int):
-        folder = Folder(path, media_type)
+        folder = Folder(path, media_type, duplicate_policy_for=self._resolver.duplicate_md5_for)
         folder.scan_media()
-        query = folder.get_query_statement('QUERY_UNPROCESSED')
-        result = folder.query(query)
-        assert isinstance(result, response.Result)
-        if result == 0 and result.data:
+        try:
+            rows = folder.compress_row_candidates()
+        except Exception as exc:
+            # 后台扫描/热重载不能因一次 DB 查询失败把事件循环线程带走
+            logger.warning('Failed to query compress candidates for %s: %s: %s', path, type(exc).__name__, exc)
+            return
+        if rows:
             running_keys = self._running_keys()
             with self._processing_lock:
                 medias = []
-                for m in result.data:
+                for m in rows:
                     if m.md5 in running_keys:
                         # 上一个 daemon 留下的同名编码还活着: 再起一个会把同一个输入
                         # 压两遍, 产出物互相覆盖. 收养线程负责给它结账.

@@ -49,8 +49,8 @@ def mark_compress_outcome(result) -> bool:
         except Exception as exc:
             logger.error('soft_remove(%s) raised %s: %s', media.path, type(exc).__name__, exc)
     elif result == ResultStatus.NOT_MEDIA:
-        # ffprobe 打不开: 终态 ignored, 下一轮扫描 (QUERY_UNPROCESSED 只收 unprocessed/failed)
-        # 不会再把拿它重试一次; 文件原地留着, 不是我们的东西不动它
+        # ffprobe 打不开: 终态 ignored; 默认 skip 策略下下一轮扫描/事件都会跳过它 (文件原地留着),
+        # 只有 duplicate_md5="reprocess" 才会在下一轮重新调度并再次探测
         try:
             media.model.update_state('compress', StateChoices.ignored)
         except Exception as exc:

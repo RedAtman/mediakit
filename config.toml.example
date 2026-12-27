@@ -14,6 +14,8 @@ cpu_limit = 200
 [compress]
 # Global compress defaults; --resolution / --fps override them per run.
 fps = 24
+# When a file's md5 already has a finished/ignored row: "skip" (default) or "reprocess".
+# duplicate_md5 = "skip"
 
 # Where db.db lives. An SQLITE_DATABASE environment variable (or .env entry) wins
 # over this value -- remove it there first if you want this line to take effect.

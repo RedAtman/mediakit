@@ -114,6 +114,7 @@ folders_file = "~/.config/mediakit/folders.txt"   # a plain one-path-per-line li
 
 [compress]                                 # global defaults; `--resolution`/`--fps` win
 fps = 24
+duplicate_md5 = "skip"                     # duplicate md5 row: skip | reprocess
 
 [database]                                 # where db.db lives; an SQLITE_DATABASE env var wins
 path = "~/Library/Application Support/mediakit/db.db"
@@ -122,7 +123,7 @@ path = "~/Library/Application Support/mediakit/db.db"
 path       = "~/Downloads/rs/jp.gv"
 media_type = "video"                       # video | audio | image
 recursive  = true                          # this subtree only
-compress   = { resolution = "HD", fps = 30 }
+compress   = { resolution = "HD", fps = 30, duplicate_md5 = "reprocess" }
 ```
 
 Start from a commented template instead of writing it by hand:
@@ -158,9 +159,15 @@ binary already keeps it in the platform state dir). Note the precedence: an `SQL
 or in `.env` wins over this line — remove it there if you want the config file to decide, otherwise startup logs
 a warning naming both values. `mediakit dedupe` follows the same database unless `--db` overrides it.
 
+`[compress] duplicate_md5` (also overridable per folder) controls what happens when a file's md5 already has a
+terminal row (`finished` or `ignored`): `"skip"` (default) leaves the file, row, and existing outputs untouched;
+`"reprocess"` updates the row to the current file, resets its state, and compresses again into a new output without
+deleting old outputs. Failed or interrupted rows keep retrying under either policy. It applies to one-shot
+compression and watch mode.
+
 An invalid config aborts startup with a one-line message instead of being ignored, and so does a run with no
 folders at all (`nothing to watch: no media folders configured` plus the three ways to fix it). Editing the file
-while the daemon runs re-reads folders and `resolution`/`fps`; changing `recursive` needs a restart.
+while the daemon runs re-reads folders, `resolution`/`fps`, and `duplicate_md5` for subsequent events; changing `recursive` needs a restart.
 
 When no config file exists, the watcher falls back to `--folder-file`, then `~/.config/mediakit/folders.txt`
 (a plain one-path-per-line list), then `-f DIR`.

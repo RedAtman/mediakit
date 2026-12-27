@@ -21,6 +21,7 @@ from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
+from src.duplicate_policy import DEFAULT_DUPLICATE_MD5, DuplicateMd5Policy
 from src.file.paths import parse_folder_file
 from utils.media import MEDIA_CATEGORIES
 from utils.video import VideoResolution
@@ -70,6 +71,8 @@ cpu_limit = 200
 [compress]
 # Global compress defaults; --resolution / --fps override them per run.
 fps = 24
+# When a file's md5 already has a finished/ignored row: "skip" (default) or "reprocess".
+# duplicate_md5 = "skip"
 
 # Where db.db lives. An SQLITE_DATABASE environment variable (or .env entry) wins
 # over this value -- remove it there first if you want this line to take effect.
@@ -141,6 +144,7 @@ class CompressOptions(BaseModel):
 
     resolution: str | None = None
     fps: int | None = Field(default=None, ge=1)
+    duplicate_md5: DuplicateMd5Policy | None = None
 
     @field_validator('resolution')
     @classmethod
@@ -270,6 +274,17 @@ class Resolver:
         entry = self.entry_for(path)
         return default if entry is None or entry.recursive is None else entry.recursive
 
+    def duplicate_md5_for(self, path: str) -> DuplicateMd5Policy:
+        """Effective duplicate-md5 policy for a path: per-folder > [compress] > default skip."""
+        policy: DuplicateMd5Policy = DEFAULT_DUPLICATE_MD5
+        global_policy = self.settings.compress.duplicate_md5
+        if global_policy is not None:
+            policy = global_policy
+        entry = self.entry_for(path)
+        if entry is not None and entry.compress is not None and entry.compress.duplicate_md5 is not None:
+            policy = entry.compress.duplicate_md5
+        return policy
+
     def compress_opts_for(self, path: str, cli_opts: dict[str, Any] | None = None) -> dict[str, Any]:
         """逐目录 compress > [compress] > CLI 显式参数之外的默认.
 
@@ -340,5 +355,8 @@ def load_settings(explicit: str | Path | None = None) -> Settings:
         # 于是键落进了上一个 section. pydantic 只会说 "extra inputs are not permitted".
         hint = ''
         if 'Extra inputs are not permitted' in detail or 'extra_forbidden' in detail:
-            hint = ' — hint: per-folder keys belong under [[watch.folders]]; [compress] only takes resolution/fps'
+            hint = (
+                ' — hint: per-folder keys belong under [[watch.folders]]; '
+                '[compress] only takes resolution/fps/duplicate_md5'
+            )
         raise ConfigError(f'invalid config {path}: {detail[:400]}{hint}') from err

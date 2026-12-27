@@ -7,6 +7,7 @@ from typing import Any
 
 from config import CONFIG
 from folder import Folder, make_media
+from src.config_file import Resolver
 from src.file.pid import daemon_pid_path, read_live_pid
 from src.patterns.middleware_context_closure import Context, MiddlewareScheduler
 from utils import file, response
@@ -108,8 +109,10 @@ def _config(*args: Any, ctx: Context, **kwargs: dict[str, Any]):
 def _scan(*args: Any, ctx: Context, **kwargs: dict[str, Any]):
     _folder = kwargs.get('folder', CONFIG.MEDIA_FILE_FOLDER)
     assert isinstance(_folder, str), 'Expected a string for path, but got %s' % type(_folder).__name__
+    resolver = kwargs.pop('_duplicate_resolver', None)
+    policy_for = resolver.duplicate_md5_for if isinstance(resolver, Resolver) else None
     try:
-        folder = Folder(_folder)
+        folder = Folder(_folder, duplicate_policy_for=policy_for)
     except FileNotFoundError:
         return
     # 已知取舍: 仍在写入的文件每轮内容 md5 都不同, 于是每轮重新入库一行、各自落 ignored.
@@ -121,15 +124,8 @@ def _scan(*args: Any, ctx: Context, **kwargs: dict[str, Any]):
 
 
 def _query(*args: Any, ctx: Context, folder: Folder, **kwargs: dict[str, Any]):
-    QUERY_UNPROCESSED = folder.get_query_statement('QUERY_UNPROCESSED')
-    if not isinstance(QUERY_UNPROCESSED, folder.VALID_QUERY_TYPE):
-        raise ValueError('Invalid query statement')
-    result = folder.query(QUERY_UNPROCESSED)
-    assert isinstance(result, response.Result)
-    assert result == 0
-    assert result == 'Success'
     medias = []
-    for media in result.data:
+    for media in folder.compress_row_candidates():
         constructed = make_media(folder, media.path)
         if constructed is not None:
             medias.append(constructed)

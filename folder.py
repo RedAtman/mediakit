@@ -11,8 +11,9 @@ from base.folder import BaseFolder
 from base.media import BaseMedia
 from base.video import Video
 from config import CONFIG
+from src.duplicate_policy import DEFAULT_DUPLICATE_MD5, skip_terminal_duplicate
 from src.mixins.db import SqlAlchemyFolderMixin
-from utils import decorator, exceptions, executor
+from utils import decorator, exceptions, executor, response
 from utils.command import CommandExecutor
 from utils.tools import Dict2Obj
 
@@ -23,10 +24,15 @@ logger = logging.getLogger()
 MEDIA_CLASSES: Dict[str, Type[BaseMedia]] = {'video': Video, 'audio': Audio}
 
 
+def _default_duplicate_policy(_path: str) -> str:
+    return DEFAULT_DUPLICATE_MD5
+
+
 def make_media(folder, path):
     """Construct media for a path, or None if the file is unprocessable (missing/not media)."""
+    policy_for = getattr(folder, 'duplicate_policy_for', None) or _default_duplicate_policy
     try:
-        return folder.MEDIA_CLS(path)
+        return folder.MEDIA_CLS(path, duplicate_policy=policy_for(path))
     except (exceptions.NotMediaException, OSError) as exc:
         # 文件不在 (被移走 / 卷未挂载) 不等于"坏媒体": 这是可能恢复的, 不该每轮扫描刷
         # WARNING. 真正不可处理 (目录、扩展名不对) 仍然告警.
@@ -38,10 +44,11 @@ def make_media(folder, path):
 
 
 class Folder(BaseFolder, SqlAlchemyFolderMixin):
-    def __init__(self, path: str, media_type: str = 'video'):
+    def __init__(self, path: str, media_type: str = 'video', duplicate_policy_for: Callable[[str], str] | None = None):
         super().__init__(path)
         self.media_type: str = media_type
         self.MEDIA_CLS: Type[BaseMedia] = self.media_cls(media_type)
+        self.duplicate_policy_for: Callable[[str], str] = duplicate_policy_for or _default_duplicate_policy
 
     @staticmethod
     def media_cls(media_type: str = 'video'):
@@ -54,19 +61,43 @@ class Folder(BaseFolder, SqlAlchemyFolderMixin):
 
     @functools.cached_property
     def medias(self):
-        return self.medias_(self.path, media_type=self.MEDIA_CLS.__name__.lower())
+        return self.medias_(
+            self.path, media_type=self.MEDIA_CLS.__name__.lower(), duplicate_policy_for=self.duplicate_policy_for
+        )
 
     @classmethod
     # @functools.cache
-    def medias_(cls, path: str, media_type: str = 'video') -> Generator[BaseMedia, Any, None]:
+    def medias_(
+        cls, path: str, media_type: str = 'video', duplicate_policy_for: Callable[[str], str] | None = None
+    ) -> Generator[BaseMedia, Any, None]:
         MEDIA_CLS: Type[BaseMedia] = cls.media_cls(media_type)
-        folder = SimpleNamespace(MEDIA_CLS=MEDIA_CLS)
+        folder = SimpleNamespace(
+            MEDIA_CLS=MEDIA_CLS, duplicate_policy_for=duplicate_policy_for or _default_duplicate_policy
+        )
         for file in cls.get_files(path):
             if MEDIA_CLS.reject_reason(file) is not None:
                 continue
             media = make_media(folder, file)
             if media is not None:
                 yield media
+
+    def compress_row_candidates(self):
+        """Rows in this folder eligible for compress under the duplicate-md5 policy.
+
+        skip keeps SQL filtering (QUERY_UNPROCESSED); reprocess needs terminal rows
+        too, so it selects all rows in the folder. The policy is uniform for direct
+        files of one folder because resolver entries are directory prefixes.
+        """
+        policy = self.duplicate_policy_for(self.abspath)
+        query_key = 'QUERY_UNPROCESSED' if skip_terminal_duplicate(policy) else 'QUERY_BY_FOLDER'
+        query = self.get_query_statement(query_key)
+        if not isinstance(query, self.VALID_QUERY_TYPE):
+            raise ValueError('Invalid query statement')
+        result = self.query(query)
+        assert isinstance(result, response.Result)
+        if result.code != response.ResultStatus.SUCCESS:
+            raise RuntimeError(f'Failed to query compress candidates: {result.msg}')
+        return list(result.data or [])
 
     def run(self, media_method: str):
         return self.run_(media_method, path=self.path, media_type=self.media_type)
