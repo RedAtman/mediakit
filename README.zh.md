@@ -85,6 +85,7 @@ macOS 上同样使用 `~/.config`；状态目录 `logs/`、`db.db` 仍在平台�
 
 ```toml
 [watch]
+watcher      = "watchdog"                         # watchdog | shared-fsevents（仅 macOS；需重启）
 cpu_limit    = 200                                # 全局；-c 优先
 folders_file = "~/.config/mediakit/folders.txt"   # 仍然支持"一行一路径 + # 注释"的纯文本清单
 
@@ -116,6 +117,7 @@ recursive 折叠效果、`cpu_limit`、压缩缺省、数据库路径（以及�
 
 ```
 config: /Users/you/.config/mediakit/config.toml
+watcher  : watchdog (one observer/emitter per watched directory)
 folders from: [[watch.folders]] + folders_file
   entries  : 326 (after de-duplication)
   usable   : 225
@@ -128,6 +130,10 @@ compress : fps=24 resolution=FHD
 database : /…/mediakit/db.db (env SQLITE_DATABASE wins)
 ```
 
+- `[watch] watcher` 选择文件系统事件后端：`"watchdog"`（默认，每个配置目录一个 watchdog observer/emitter）或
+  `"shared-fsevents"`（仅 macOS：一个共享 FSEvents 流 + 一个共享轮询兜底线程，大目录列表下线程与 fd 占用更低）。
+  纯配置项；非法值启动时报 `ConfigError`，非 macOS 选 `shared-fsevents` 会快速失败，修改 `watcher` 需要重启守护进程。
+  Linux/Windows 的共享后端记录在 `TECH_DEBT.md`。
 - `[database] path` 在任何调度器之前生效，因此 `db.db` 可以放在项目之外（冻结二进制本来就放在平台状态目录）。
   注意优先级：环境变量或 `.env` 里的 `SQLITE_DATABASE` **优先于**这一行 —— 想让它生效需要先删掉那边；
   否则启动时会打一条 warning 同时列出两个路径。`mediakit dedupe` 默认也跟随同一个库，`--db` 仍可覆盖。
@@ -135,7 +141,7 @@ database : /…/mediakit/db.db (env SQLITE_DATABASE wins)
   `config error: …`，不会静默忽略。
 - **一个目录都没有配**同样硬失败：`nothing to watch: no media folders configured`，并列出三条修复途径
   （`--init-config` / `--folder-file` / `-f`），不会再静默去盯一个相对路径。
-- 运行中编辑：目录增删与 `resolution`/`fps` 热生效（清单文件自身也参与轮询）；`recursive` 变更需重启。
+- 运行中编辑：目录增删与 `resolution`/`fps` 热生效（清单文件自身也参与轮询）；`recursive` 或 `watcher` 变更需重启。
 - `cpu_limit` 是全局的（限流协调器是单例）；`max_workers` 目前也是全局的（一次 flush 一个线程池）。
 
 ### 停止监控

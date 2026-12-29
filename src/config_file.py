@@ -17,7 +17,7 @@ import os
 from pathlib import Path
 import sys
 import tomllib
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
@@ -38,6 +38,9 @@ __all__ = [
     'FolderEntry',
     'Resolver',
     'Settings',
+    'WatcherBackend',
+    'WATCHER_BACKENDS',
+    'DEFAULT_WATCHER_BACKEND',
     'config_dir',
     'default_config_path',
     'find_config_file',
@@ -46,6 +49,10 @@ __all__ = [
 
 CONFIG_ENV_VAR = 'MEDIAKIT_CONFIG'
 CONFIG_FILENAME = 'config.toml'
+
+WatcherBackend = Literal['watchdog', 'shared-fsevents']
+WATCHER_BACKENDS = ('watchdog', 'shared-fsevents')
+DEFAULT_WATCHER_BACKEND: WatcherBackend = 'watchdog'
 
 
 class ConfigError(ValueError):
@@ -65,6 +72,10 @@ EXAMPLE_CONFIG_TEXT = """# mediakit watch configuration
 [watch]
 # Total CPU budget across workers; 100 == one core. `-c` overrides it.
 cpu_limit = 200
+# Filesystem event backend: "watchdog" (default, one stream/thread per directory) or
+# "shared-fsevents" (macOS only: one shared FSEvents stream plus one shared polling fallback).
+# Changing the backend requires a daemon restart.
+# watcher = "watchdog"
 # Keep a long folder list as a plain file instead of hundreds of [[watch.folders]]:
 # folders_file = "~/.config/mediakit/folders.txt"
 
@@ -202,8 +213,17 @@ class WatchSettings(BaseModel):
     model_config = ConfigDict(extra='forbid')
 
     cpu_limit: int | None = Field(default=None, ge=1)
+    watcher: WatcherBackend = DEFAULT_WATCHER_BACKEND
     # 旧的纯文本清单可以直接在这里引用, 不必把 300+ 行改写成 [[watch.folders]]
     folders_file: str | None = None
+
+    @field_validator('watcher', mode='before')
+    @classmethod
+    def _known_watcher(cls, value: Any) -> Any:
+        if value not in WATCHER_BACKENDS:
+            raise ValueError(f'watch.watcher must be one of {WATCHER_BACKENDS}, got {value!r}')
+        return value
+
     folders: list[FolderEntry] = Field(default_factory=list)
 
     @model_validator(mode='after')

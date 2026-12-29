@@ -109,6 +109,7 @@ Watch mode reads `~/.config/mediakit/config.toml` (override with `--config` or `
 
 ```toml
 [watch]
+watcher     = "watchdog"                   # watchdog | shared-fsevents (macOS only; needs restart)
 cpu_limit   = 200                          # global; `-c` wins
 folders_file = "~/.config/mediakit/folders.txt"   # a plain one-path-per-line list still works
 
@@ -142,6 +143,7 @@ compress defaults, the database path (and whether an env var overrides it), plus
 
 ```
 config: /Users/you/.config/mediakit/config.toml
+watcher  : watchdog (one observer/emitter per watched directory)
 folders from: [[watch.folders]] + folders_file
   entries  : 326 (after de-duplication)
   usable   : 225
@@ -165,9 +167,15 @@ terminal row (`finished` or `ignored`): `"skip"` (default) leaves the file, row,
 deleting old outputs. Failed or interrupted rows keep retrying under either policy. It applies to one-shot
 compression and watch mode.
 
+`[watch] watcher` selects the filesystem event backend: `"watchdog"` (default, one watchdog observer/emitter
+per configured directory) or `"shared-fsevents"` (macOS only: one shared FSEvents stream plus one shared polling
+fallback thread, keeping thread and fd counts low for large folder lists). Config-only option; invalid values
+abort startup with `ConfigError`, selecting `shared-fsevents` on non-macOS fails fast, and changing `watcher` needs
+a daemon restart. Linux/Windows shared backends are tracked in `TECH_DEBT.md`.
+
 An invalid config aborts startup with a one-line message instead of being ignored, and so does a run with no
 folders at all (`nothing to watch: no media folders configured` plus the three ways to fix it). Editing the file
-while the daemon runs re-reads folders, `resolution`/`fps`, and `duplicate_md5` for subsequent events; changing `recursive` needs a restart.
+while the daemon runs re-reads folders, `resolution`/`fps`, and `duplicate_md5` for subsequent events; changing `recursive` or `watcher` needs a restart.
 
 When no config file exists, the watcher falls back to `--folder-file`, then `~/.config/mediakit/folders.txt`
 (a plain one-path-per-line list), then `-f DIR`.

@@ -21,6 +21,12 @@ EST_MS_PER_STREAM = 95
 MAX_MISSING_SHOWN = 5
 
 
+def _shared_fsevents_available() -> bool:
+    from src.schedulers.watch_backend import SharedFSEventsBackend
+
+    return SharedFSEventsBackend().available()
+
+
 def _resolve(paths_from_config: list[str], folder_file: str | None) -> tuple[list[str], str]:
     """Folders this install would watch, plus where they came from (same order as watch)."""
     if paths_from_config:
@@ -41,6 +47,16 @@ def build_report(settings: Settings, config_path: str | None = None, folder_file
     # 调用方传进来的就是它实际加载的那份; 没传才去解析默认位置
     resolved = config_path or find_config_file(None)
     lines.append(f'config: {resolved or "(none found — using -f / --folder-file only)"}')
+    watcher_name = settings.watch.watcher
+    shared_available = watcher_name == 'shared-fsevents' and _shared_fsevents_available()
+    if watcher_name == 'shared-fsevents':
+        if shared_available:
+            watcher_note = 'one shared FSEvents stream + one shared polling fallback thread'
+        else:
+            watcher_note = 'UNAVAILABLE on this platform — startup will fail fast'
+    else:
+        watcher_note = 'one observer/emitter per watched directory'
+    lines.append(f'watcher  : {watcher_name} ({watcher_note})')
 
     if not paths:
         lines.append('folders: none — a watch run would fail with "nothing to watch"')
@@ -78,13 +94,24 @@ def build_report(settings: Settings, config_path: str | None = None, folder_file
             lines.append(f'  recursive entries: {len(recursive)} → collapsed to {len(collapsed)} watch(es)')
 
         watch_count = len([p for p in valid if p not in recursive]) + len(collapsed)
-        mb = watch_count * EST_BYTES_PER_STREAM / 1024 / 1024
         plural = '' if watch_count == 1 else 's'
-        lines.append(
-            f'  estimate : {watch_count} FSEvents stream{plural} ≈ {watch_count} thread{plural}, '
-            f'~{mb:.1f} MB stacks, ~{watch_count * EST_FDS_PER_STREAM} fds, '
-            f'~{watch_count * EST_MS_PER_STREAM / 1000:.1f}s to schedule (serial)'
-        )
+        if watcher_name == 'shared-fsevents':
+            if shared_available:
+                lines.append(
+                    f'  estimate : shared-fsevents keeps 1 shared FSEvents stream for {watch_count} watch(es) '
+                    '(~1 emitter thread + 1 dispatcher thread, not per-directory streams)'
+                )
+            else:
+                lines.append(
+                    '  estimate : n/a — shared-fsevents unavailable, startup fails fast before creating any stream'
+                )
+        else:
+            mb = watch_count * EST_BYTES_PER_STREAM / 1024 / 1024
+            lines.append(
+                f'  estimate : {watch_count} FSEvents stream{plural} ≈ {watch_count} thread{plural}, '
+                f'~{mb:.1f} MB stacks, ~{watch_count * EST_FDS_PER_STREAM} fds, '
+                f'~{watch_count * EST_MS_PER_STREAM / 1000:.1f}s to schedule (serial)'
+            )
 
     watch = settings.watch
     compress = settings.compress

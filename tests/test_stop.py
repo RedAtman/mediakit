@@ -184,7 +184,7 @@ class TestStopCli(TestCase):
 class TestWatcherPidFile(TestCase):
     def setUp(self):
         self.patchers = [
-            mock.patch('src.schedulers.watcher.Observer'),
+            mock.patch('src.schedulers.watch_backend.Observer'),
             mock.patch('src.schedulers.watcher.DebounceBuffer'),
             mock.patch('src.schedulers.watcher.FileStabilityTracker'),
             mock.patch('src.schedulers.watcher.os.path.isdir', return_value=True),
@@ -266,7 +266,7 @@ class TestPidReservationBeforeBacklog(TestCase):
 
     def setUp(self):
         self.patchers = [
-            mock.patch('src.schedulers.watcher.Observer'),
+            mock.patch('src.schedulers.watch_backend.Observer'),
             mock.patch('src.schedulers.watcher.DebounceBuffer'),
             mock.patch('src.schedulers.watcher.FileStabilityTracker'),
             mock.patch('src.schedulers.watcher.os.path.isdir', return_value=True),
@@ -334,7 +334,7 @@ class TestPidReservationBeforeBacklog(TestCase):
 class TestWatcherInflightTracking(TestCase):
     def setUp(self):
         self.patchers = [
-            mock.patch('src.schedulers.watcher.Observer'),
+            mock.patch('src.schedulers.watch_backend.Observer'),
             mock.patch('src.schedulers.watcher.DebounceBuffer'),
             mock.patch('src.schedulers.watcher.FileStabilityTracker'),
         ]

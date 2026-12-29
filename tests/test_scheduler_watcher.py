@@ -13,7 +13,7 @@ from utils import exceptions
 class TestWatcherScheduler(TestCase):
     def setUp(self):
         self.patchers = [
-            mock.patch('src.schedulers.watcher.Observer'),
+            mock.patch('src.schedulers.watch_backend.Observer'),
             mock.patch('src.schedulers.watcher.DebounceBuffer'),
             mock.patch('src.schedulers.watcher.FileStabilityTracker'),
             mock.patch('src.schedulers.watcher.os.path.isdir', return_value=True),
@@ -989,7 +989,7 @@ class TestWatcherScheduler(TestCase):
 class TestWatcherMultiFolder(TestCase):
     def setUp(self):
         self.patchers = [
-            mock.patch('src.schedulers.watcher.Observer'),
+            mock.patch('src.schedulers.watch_backend.Observer'),
             mock.patch('src.schedulers.watcher.DebounceBuffer'),
             mock.patch('src.schedulers.watcher.FileStabilityTracker'),
         ]
@@ -1137,7 +1137,7 @@ class TestDynamicConfigIntegration(TestCase):
         self.tmp_config.close()
 
         self.patchers = [
-            mock.patch('src.schedulers.watcher.Observer'),
+            mock.patch('src.schedulers.watch_backend.Observer'),
             mock.patch('src.schedulers.watcher.DebounceBuffer'),
             mock.patch('src.schedulers.watcher.FileStabilityTracker'),
         ]
@@ -1377,7 +1377,7 @@ class TestLateConfiguredPathReconcile(TestCase):
         fake_polling = mock.Mock()
         fake_polling.schedule.return_value = mock.Mock(name='poll_watch')
         with (
-            mock.patch.object(watcher_module, 'PollingObserver', return_value=fake_polling),
+            mock.patch('src.schedulers.watch_backend.PollingObserver', return_value=fake_polling),
             mock.patch.object(watcher_module.logger, 'warning') as warn,
         ):
             self._poll(s, lambda _p: True)
@@ -1393,7 +1393,6 @@ class TestLateConfiguredPathReconcile(TestCase):
         self.assertEqual(warn.call_count, 1)
 
     def test_schedule_failure_fallback_evicts_collapsed_child(self):
-        from src.schedulers import watcher as watcher_module
 
         child_watch = mock.Mock(name='child_watch')
         s = self._scheduler(
@@ -1402,7 +1401,7 @@ class TestLateConfiguredPathReconcile(TestCase):
         s.observer.schedule.side_effect = RuntimeError('fsevents failed')
         fake_polling = mock.Mock()
         fake_polling.schedule.return_value = mock.Mock(name='poll_watch')
-        with mock.patch.object(watcher_module, 'PollingObserver', return_value=fake_polling):
+        with mock.patch('src.schedulers.watch_backend.PollingObserver', return_value=fake_polling):
             self._poll(s, lambda _p: True)
 
         s.observer.schedule.assert_called_once()
@@ -1553,7 +1552,7 @@ def test_replacing_the_observer_stops_the_old_one():
 
     scheduler = WatcherScheduler()
     with (
-        mock.patch.object(watcher_module, 'Observer', FakeObserver),
+        mock.patch('src.schedulers.watch_backend.Observer', FakeObserver),
         mock.patch.object(watcher_module, 'DebounceBuffer'),
         mock.patch.object(watcher_module, 'FileStabilityTracker'),
         mock.patch.object(watcher_module, '_WatchEventHandler'),
@@ -1601,7 +1600,7 @@ def test_audit_moves_a_dead_stream_to_polling_and_never_touches_fsevents():
 
     with (
         mock.patch.object(watcher_module, '_is_live', side_effect=lambda _obs, w: alive[w]),
-        mock.patch.object(watcher_module, 'PollingObserver') as polling_cls,
+        mock.patch('src.schedulers.watch_backend.PollingObserver') as polling_cls,
     ):
         scheduler._audit_watches()
 
@@ -1623,7 +1622,7 @@ def test_audit_leaves_a_healthy_setup_completely_alone():
 
     with (
         mock.patch.object(watcher_module, '_is_live', return_value=True),
-        mock.patch.object(watcher_module, 'PollingObserver') as polling_cls,
+        mock.patch('src.schedulers.watch_backend.PollingObserver') as polling_cls,
     ):
         scheduler._audit_watches()
 
@@ -1638,7 +1637,7 @@ def test_audit_does_not_re_schedule_an_already_polled_folder():
     scheduler = _scheduler_with_watches({'/a': False})
     with (
         mock.patch.object(watcher_module, '_is_live', return_value=True),
-        mock.patch.object(watcher_module, 'PollingObserver') as polling_cls,
+        mock.patch('src.schedulers.watch_backend.PollingObserver') as polling_cls,
     ):
         scheduler._poll({'/a': False})
         polling_cls.return_value.schedule.reset_mock()
@@ -1655,7 +1654,7 @@ def test_audit_does_not_resurrect_a_path_removed_from_the_config():
     scheduler = _scheduler_with_watches({'/gone': False})
     with (
         mock.patch.object(watcher_module, '_is_live', return_value=False),
-        mock.patch.object(watcher_module, 'PollingObserver') as polling_cls,
+        mock.patch('src.schedulers.watch_backend.PollingObserver') as polling_cls,
     ):
         scheduler._audit_watches()  # 死 -> 轮询
         assert scheduler._watches['/gone'].polled is True
@@ -1675,7 +1674,7 @@ def test_audit_disables_recovery_when_liveness_cannot_be_read():
     scheduler = _scheduler_with_watches({'/a': False})
     with (
         mock.patch.object(watcher_module, '_is_live', return_value=None),
-        mock.patch.object(watcher_module, 'PollingObserver') as polling_cls,
+        mock.patch('src.schedulers.watch_backend.PollingObserver') as polling_cls,
         mock.patch.object(watcher_module, 'logger') as logger,
     ):
         scheduler._audit_watches()
@@ -1686,7 +1685,6 @@ def test_audit_disables_recovery_when_liveness_cannot_be_read():
 
 
 def test_one_unpollable_folder_does_not_stop_the_others():
-    from src.schedulers import watcher as watcher_module
 
     scheduler = _scheduler_with_watches({})
     polling = mock.MagicMock()
@@ -1697,7 +1695,7 @@ def test_one_unpollable_folder_does_not_stop_the_others():
         return mock.Mock(name=path)
 
     polling.schedule.side_effect = _schedule
-    with mock.patch.object(watcher_module, 'PollingObserver', return_value=polling):
+    with mock.patch('src.schedulers.watch_backend.PollingObserver', return_value=polling):
         polled = scheduler._poll({'/bad': False, '/good': True})
 
     assert polled == ['/good']
@@ -1709,10 +1707,9 @@ def test_one_unpollable_folder_does_not_stop_the_others():
 
 def test_forget_unschedules_on_the_owning_observer():
     """归属来自登记项: 对错的 observer 调 unschedule 会静默摘错 emitter 或抛 KeyError."""
-    from src.schedulers import watcher as watcher_module
 
     scheduler = _scheduler_with_watches({'/polled': False, '/streamed': False})
-    with mock.patch.object(watcher_module, 'PollingObserver') as polling_cls:
+    with mock.patch('src.schedulers.watch_backend.PollingObserver') as polling_cls:
         scheduler._poll({'/polled': False})
     fallback_watch = scheduler._watches['/polled'].watch
     streamed_watch = scheduler._watches['/streamed'].watch
@@ -1726,10 +1723,9 @@ def test_forget_unschedules_on_the_owning_observer():
 
 
 def test_retiring_the_observer_stops_both_and_clears_records():
-    from src.schedulers import watcher as watcher_module
 
     scheduler = _scheduler_with_watches({'/a': False})
-    with mock.patch.object(watcher_module, 'PollingObserver'):
+    with mock.patch('src.schedulers.watch_backend.PollingObserver'):
         scheduler._poll({'/a': False})
     scheduler._stop_observer = mock.Mock()
 
@@ -1747,7 +1743,7 @@ def test_setup_records_every_path_with_its_recursive_flag():
 
     scheduler = WatcherScheduler()
     with (
-        mock.patch.object(watcher_module, 'Observer') as observer_cls,
+        mock.patch('src.schedulers.watch_backend.Observer') as observer_cls,
         mock.patch.object(watcher_module, 'DebounceBuffer'),
         mock.patch.object(watcher_module, 'FileStabilityTracker'),
         mock.patch.object(watcher_module, '_WatchEventHandler'),
@@ -1796,7 +1792,7 @@ def test_a_poll_start_failure_keeps_the_record_for_the_next_audit():
     scheduler = _scheduler_with_watches({'/dead': False})
     with (
         mock.patch.object(watcher_module, '_is_live', return_value=False),
-        mock.patch.object(watcher_module, 'PollingObserver', side_effect=RuntimeError("can't start new thread")),
+        mock.patch('src.schedulers.watch_backend.PollingObserver', side_effect=RuntimeError("can't start new thread")),
     ):
         scheduler._audit_watches()  # 不应抛
 
@@ -1807,14 +1803,13 @@ def test_a_poll_start_failure_keeps_the_record_for_the_next_audit():
 
 def test_a_dead_polling_observer_is_rebuilt_before_scheduling():
     """watchdog 在 io 线程已死的 observer 上 schedule() 不报错也不启动 emitter —— 必须重建."""
-    from src.schedulers import watcher as watcher_module
 
     scheduler = _scheduler_with_watches({})
     dead_poller = mock.Mock()
     dead_poller.is_alive.return_value = False
     scheduler.fallback_observer = dead_poller
 
-    with mock.patch.object(watcher_module, 'PollingObserver') as polling_cls:
+    with mock.patch('src.schedulers.watch_backend.PollingObserver') as polling_cls:
         polled = scheduler._poll({'/a': True})
 
     assert polled == ['/a']
@@ -1825,10 +1820,9 @@ def test_a_dead_polling_observer_is_rebuilt_before_scheduling():
 
 def test_a_dead_polling_emitter_is_unscheduled_before_rescheduling():
     """死 emitter 还在映射里: 不先 unschedule, watchdog 会认为已调度而复用它."""
-    from src.schedulers import watcher as watcher_module
 
     scheduler = _scheduler_with_watches({'/a': False})
-    with mock.patch.object(watcher_module, 'PollingObserver') as polling_cls:
+    with mock.patch('src.schedulers.watch_backend.PollingObserver') as polling_cls:
         scheduler._poll({'/a': False})
         first_watch = scheduler._watches['/a'].watch
         polling_cls.return_value.schedule.reset_mock()
@@ -1877,7 +1871,7 @@ def test_audit_asks_liveness_of_the_owning_observer():
     from src.schedulers import watcher as watcher_module
 
     scheduler = _scheduler_with_watches({'/polled': False})
-    with mock.patch.object(watcher_module, 'PollingObserver') as polling_cls:
+    with mock.patch('src.schedulers.watch_backend.PollingObserver') as polling_cls:
         scheduler._poll({'/polled': False})
 
     seen = []
@@ -1957,7 +1951,7 @@ def test_a_mass_death_degrades_in_batches_to_keep_the_loop_alive():
 
     with (
         mock.patch.object(watcher_module, '_is_live', return_value=False),
-        mock.patch.object(watcher_module, 'PollingObserver') as polling_cls,
+        mock.patch('src.schedulers.watch_backend.PollingObserver') as polling_cls,
         mock.patch.object(watcher_module, 'logger') as logger,
     ):
         scheduler._audit_watches()

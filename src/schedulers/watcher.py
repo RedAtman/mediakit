@@ -8,11 +8,9 @@ import os
 import signal
 import threading
 import time
-from typing import Callable
+from typing import Any, Callable
 
 from watchdog.events import FileSystemEventHandler
-from watchdog.observers import Observer
-from watchdog.observers.polling import PollingObserver
 
 from config import CONFIG
 from folder import Folder, make_media
@@ -27,6 +25,7 @@ from utils.media import MEDIA_CATEGORIES, guess
 from .callbacks import mark_compress_outcome
 from .media import COMPRESS_OPTS
 from .media import compress as media_compress
+from .watch_backend import Backend, WatchdogBackend, create_watch_backend
 
 logger = logging.getLogger()
 
@@ -37,6 +36,7 @@ POLLING_FALLBACK_SECONDS = 5.0
 
 # 审计间隔: 与 config 轮询同频. 1-2s 就够发现死流, 没必要更密.
 AUDIT_INTERVAL_SECONDS = 5.0
+
 
 # 每次审计最多降多少个目录到轮询. 单个目录出问题 -> 1 个; 整个 observer 死掉 -> 233 个,
 # 而每个轮询线程启动时都要在主线程拍一次全树快照, 全过来会把事件循环卡死.
@@ -183,7 +183,7 @@ class WatcherScheduler:
 
     def __init__(self):
         self._stop_event = threading.Event()
-        self.observer: Observer | None = None
+        self.observer: Any = None
         self.task_manager = None
         self._inflight_batch = threading.Event()
         self._flush_lock = threading.Lock()
@@ -206,11 +206,12 @@ class WatcherScheduler:
         # 配置里声明的完整目录列表 (含启动时还不存在的目录), 用于轮询补齐晚出现的目录
         self._configured_paths: tuple[str, ...] = ()
         # FSEvents 流建不起来时的兜底 observer (见 _audit_watches)
-        self.fallback_observer: PollingObserver | None = None
+        self.fallback_observer: Any = None
         self._poll_failed: set[str] = set()
         self._liveness_unavailable = False
         self._observer_degraded = False
         # Watcher parameter cache (set during core())
+        self._backend: Backend = WatchdogBackend()
         self._recursive: bool = False
         self._media_type: str = 'video'
         self._max_workers: int = 1
@@ -456,6 +457,16 @@ class WatcherScheduler:
         self._liveness_unavailable = False
         self._observer_degraded = False
 
+    def _make_observer(self):
+        return self._backend.make_observer()
+
+    def _make_fallback_observer(self):
+        return self._backend.make_fallback_observer(POLLING_FALLBACK_SECONDS)
+
+    def _sync_observer(self) -> None:
+        if self.observer is not None:
+            self._backend.sync_observer(self.observer)
+
     def _setup_observer(self, path: str, recursive: bool, media_type: str, max_workers: int):
         buffer = DebounceBuffer(
             calm_period=5.0,
@@ -471,7 +482,7 @@ class WatcherScheduler:
         self._handler = handler
 
         self._retire_observer()
-        self.observer = Observer()
+        self.observer = self._make_observer()
         watch = self.observer.schedule(handler, path, recursive=recursive)
         self._watches[path] = _Watch(watch, recursive)
         self.observer.start()
@@ -619,6 +630,12 @@ class WatcherScheduler:
                 # 改了 TOML: 重新加载, 同时刷新 resolver, 让 resolution/fps 的改动对新事件生效.
                 # recursive 的改动要重新 schedule, 属于重启才生效的项 (见 README).
                 settings = load_settings(self._config_filepath)
+                if settings.watch.watcher != self._backend.name:
+                    logger.warning(
+                        'watch.watcher changed to %s; restart the daemon to switch backends (still using %s)',
+                        settings.watch.watcher,
+                        self._backend.name,
+                    )
                 self._resolver = settings.resolver()
                 raw_paths = self._resolver.paths()
             else:
@@ -660,11 +677,8 @@ class WatcherScheduler:
                     len(to_add),
                 )
                 self._setup_multi_observer(sorted(to_add), self._recursive, self._media_type, self._max_workers)
-                for path in to_add:
-                    try:
-                        self._feed_existing(path, self._media_type, self._max_workers)
-                    except Exception:  # noqa: BLE001 — 一个目录扫描失败不该带走事件循环
-                        logger.exception('Failed to feed existing media for newly watched path %s', path)
+                for path in sorted(to_add):
+                    self._feed_configured_path(path)
             else:
                 logger.info('Config monitoring: observer not initialized and no new valid paths; nothing to do')
             self._config_mtime = current_mtime
@@ -675,23 +689,28 @@ class WatcherScheduler:
             self._forget(path)
             logger.info('Stopped watching (removed from config): %s', path)
 
-        for path in to_add:
-            self._add_configured_watch(path, new_valid)
+        feed_paths = [path for path in to_add if self._schedule_configured_watch(path, new_valid)]
+        self._sync_observer()
+        for path in feed_paths:
+            self._feed_configured_path(path)
 
         self._config_mtime = current_mtime
         self._folders_mtime = folders_mtime
 
-    def _add_configured_watch(self, path: str, desired_paths: set[str]) -> None:
+    def _schedule_configured_watch(self, path: str, desired_paths: set[str]) -> bool:
         """Schedule one newly available configured directory on the main observer.
 
         Shared by config reload and late-directory reconcile so both paths keep the
         same failure semantics: a schedule error falls back to the polling observer
-        (never retrying FSEvents every tick), recursive parents only evict nested
-        children that are not themselves desired, and a feed failure is contained.
+        (never retrying FSEvents every tick), and recursive parents only evict nested
+        children that are not themselves desired.
+
+        Callers schedule a whole batch, sync the shared watch set once, and only then
+        feed existing media: files created during the feed must already be watched.
         """
         if not os.path.isdir(path):
             logger.warning('Cannot watch configured path (not a directory): %s', path)
-            return
+            return False
         path_recursive = self._resolver.recursive_for(path, self._recursive)
         try:
             watch = self.observer.schedule(self._handler, path, recursive=path_recursive)
@@ -716,6 +735,9 @@ class WatcherScheduler:
             ):
                 self._forget(child)
                 logger.info('Stopped watching nested path covered by recursive parent: %s', child)
+        return True
+
+    def _feed_configured_path(self, path: str) -> None:
         try:
             self._feed_existing(
                 path, _processing_media_type(self._resolver.media_type_for(path, self._media_type)), self._max_workers
@@ -756,8 +778,10 @@ class WatcherScheduler:
             )
             to_add = to_add[:DEGRADE_BATCH]
         desired_set = set(desired)
-        for path in to_add:
-            self._add_configured_watch(path, desired_set)
+        feed_paths = [path for path in to_add if self._schedule_configured_watch(path, desired_set)]
+        self._sync_observer()
+        for path in feed_paths:
+            self._feed_configured_path(path)
 
     def _forget(self, path: str) -> None:
         """把一个目录从登记表里去掉, 并按归属把 watch 从对的 observer 上摘下来.
@@ -862,7 +886,7 @@ class WatcherScheduler:
             self.fallback_observer = None
         if self.fallback_observer is None:
             try:
-                observer = PollingObserver(timeout=POLLING_FALLBACK_SECONDS)
+                observer = self._make_fallback_observer()
                 observer.start()
                 self.fallback_observer = observer
             except Exception:  # noqa: BLE001 — 兜底本身失败只能记下来, 不能拖垮主循环
@@ -947,7 +971,7 @@ class WatcherScheduler:
         # New Observer + clear stale state so the dict matches what this Observer
         # actually schedules (callers may pass a subset when adding late paths).
         self._retire_observer()
-        self.observer = Observer()
+        self.observer = self._make_observer()
         for path in paths:
             path_recursive = self._resolver.recursive_for(path, recursive)
             watch = self.observer.schedule(handler, path, recursive=path_recursive)
@@ -1023,6 +1047,7 @@ class WatcherScheduler:
 
         # 配置非法就让进程 Failed fast: 静默忽略一个写错的 key 比拒绝启动更糟
         settings = load_settings(config_path)
+        self._backend = create_watch_backend(settings.watch.watcher)
         self._resolver = settings.resolver()
         # CLI -c 优先于 config 里的 watch.cpu_limit 优先于环境/CONFIG
         cpu_limit = kwargs.get('cpu_limit') or settings.watch.cpu_limit

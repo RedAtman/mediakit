@@ -49,8 +49,33 @@ def test_estimate_uses_the_measured_coefficients(tmp_path):
     alive2 = tmp_path / 'alive2'
     alive2.mkdir()
     report = build_report(_settings([str(alive), str(alive2)]), str(tmp_path / 'c.toml'))
+    assert 'watcher  : watchdog (one observer/emitter per watched directory)' in report
+    assert 'estimate : 2 FSEvents streams ≈ 2 threads' in report
     assert f'~{2 * EST_FDS_PER_STREAM} fds' in report
     assert f'~{2 * EST_MS_PER_STREAM / 1000:.1f}s to schedule' in report
+
+
+def test_shared_fsevents_available_reports_shared_estimate(tmp_path):
+    alive = tmp_path / 'alive'
+    alive.mkdir()
+    settings = Settings(watch={'watcher': 'shared-fsevents', 'folders': [{'path': str(alive)}]})
+    with mock.patch('src.schedulers.watch_backend.SharedFSEventsBackend.available', return_value=True):
+        report = build_report(settings, str(tmp_path / 'c.toml'))
+    assert 'watcher  : shared-fsevents (one shared FSEvents stream + one shared polling fallback thread)' in report
+    assert 'shared-fsevents keeps 1 shared FSEvents stream for 1 watch(es)' in report
+    assert 'not per-directory streams' in report
+
+
+def test_shared_fsevents_unavailable_report_has_no_shared_estimate(tmp_path):
+    alive = tmp_path / 'alive'
+    alive.mkdir()
+    settings = Settings(watch={'watcher': 'shared-fsevents', 'folders': [{'path': str(alive)}]})
+    with mock.patch('src.schedulers.watch_backend.SharedFSEventsBackend.available', return_value=False):
+        report = build_report(settings, str(tmp_path / 'c.toml'))
+    assert 'watcher  : shared-fsevents (UNAVAILABLE on this platform — startup will fail fast)' in report
+    assert 'shared-fsevents unavailable, startup fails fast before creating any stream' in report
+    assert 'keeps 1 shared FSEvents stream' not in report
+    assert 'emitter thread' not in report
 
 
 def test_empty_config_is_reported_not_crashed(tmp_path):

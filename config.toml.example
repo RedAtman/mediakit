@@ -8,6 +8,10 @@
 [watch]
 # Total CPU budget across workers; 100 == one core. `-c` overrides it.
 cpu_limit = 200
+# Filesystem event backend: "watchdog" (default, one stream/thread per directory) or
+# "shared-fsevents" (macOS only: one shared FSEvents stream plus one shared polling fallback).
+# Changing the backend requires a daemon restart.
+# watcher = "watchdog"
 # Keep a long folder list as a plain file instead of hundreds of [[watch.folders]]:
 # folders_file = "~/.config/mediakit/folders.txt"
 
