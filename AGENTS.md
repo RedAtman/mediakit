@@ -342,7 +342,7 @@ No secrets required: the release uses the default `GITHUB_TOKEN` with
   `[[watch.folders]]` entries are merged on top and win on duplicates. Per-path `media_type`/`recursive`/`compress`
   are resolved by longest prefix over the event path (`Resolver`, realpath on both sides because macOS `/tmp` is
   `/private/tmp`); watch keeps ONE buffer/handler, so per-path behaviour must stay a lookup, not per-path threads.
-  Editing the file hot-reloads folders, resolution/fps and `duplicate_md5` for subsequent events; `recursive` changes need a restart.
+  Editing the file hot-reloads folders, resolution/fps and `duplicate_md5` for subsequent events; `recursive` changes need a restart. Configured directories that were missing at startup (or appeared after a config/folders edit) are re-checked on the 5s config poll and added with existing-media feed without needing a config mtime change; the 5s re-check caps additions at `DEGRADE_BATCH` per tick (the mtime-change config reload path keeps its existing uncapped add), and a newly added path whose FSEvents schedule fails is moved to the polling fallback instead of retrying FSEvents every tick.
   `cpu_limit` is global by design (single coordinator) and `max_workers` stays global for now (one pool per flush
   batch)
 - **`duplicate_md5` policy (both one-shot compress and watch)** — `[compress] duplicate_md5` (default `"skip"`,

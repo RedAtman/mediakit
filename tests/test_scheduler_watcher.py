@@ -1180,6 +1180,305 @@ class TestDynamicConfigIntegration(TestCase):
         self.assertNotIn('/tmp/dir1', s._watches)
         self.assertIn('/tmp/dir2', s._watches)
 
+    def test_core_keeps_missing_configured_paths_for_late_reconcile(self):
+        """A configured directory missing at startup must be added when it appears later."""
+        s = self.scheduler
+        s._feed_existing = mock.Mock()
+        s._run_event_loop = mock.Mock()
+        with open(self.tmp_config.name, 'w') as f:
+            f.write('/tmp/present\n/tmp/late\n')
+
+        with mock.patch('src.schedulers.watcher.os.path.isdir', side_effect=lambda p: p == '/tmp/present'):
+            s.core(folder_file=self.tmp_config.name, type='video', max_workers=2, cpu_limit=None, no_scan_existing=True)
+
+        self.assertEqual(s._configured_paths, ('/tmp/present', '/tmp/late'))
+        self.assertEqual(set(s._watches), {'/tmp/present'})
+        s._feed_existing.reset_mock()
+
+        # Same config/folders mtimes: only the directory becoming available is the trigger.
+        with mock.patch(
+            'src.schedulers.watcher.os.path.isdir', side_effect=lambda p: p in ('/tmp/present', '/tmp/late')
+        ):
+            s._check_config_file_changes()
+
+        self.assertIn('/tmp/late', s._watches)
+        s._feed_existing.assert_called_once_with('/tmp/late', 'video', 2)
+
+    def test_core_toml_keeps_missing_configured_paths_for_late_reconcile(self):
+        """TOML branch must retain missing configured paths too (not just --folder-file)."""
+        import tempfile
+
+        s = self.scheduler
+        s._feed_existing = mock.Mock()
+        s._run_event_loop = mock.Mock()
+        with tempfile.TemporaryDirectory() as tmp:
+            present = os.path.join(tmp, 'present')
+            late = os.path.join(tmp, 'late')
+            os.mkdir(present)
+            cfg = Path(tmp) / 'config.toml'
+            cfg.write_text('')
+            settings = Settings(watch={'folders': [{'path': present}, {'path': late}]})
+            with (
+                mock.patch('src.schedulers.watcher.load_settings', return_value=settings),
+                mock.patch('src.schedulers.watcher.find_config_file', return_value=cfg),
+            ):
+                s.core(config=str(cfg), type='video', max_workers=2, cpu_limit=None, no_scan_existing=True)
+
+        self.assertEqual(s._configured_paths, tuple(s._resolver.paths()))
+        self.assertIn(os.path.realpath(late), s._configured_paths)
+        self.assertEqual(set(s._watches), {os.path.realpath(present)})
+
+
+class TestLateConfiguredPathReconcile(TestCase):
+    def _scheduler(self, configured, watches=None, recursive=False, resolver=None):
+        from src.schedulers.watcher import WatcherScheduler
+
+        s = WatcherScheduler()
+        s._config_filepath = '/tmp/fake_config.toml'
+        s._config_mtime = 100.0
+        s._folders_file = None
+        s._folders_mtime = None
+        s._configured_paths = tuple(configured)
+        s._recursive = recursive
+        s._media_type = 'video'
+        s._max_workers = 1
+        s.observer = mock.Mock()
+        s._handler = mock.Mock()
+        s._watches = watches if watches is not None else {}
+        s._feed_existing = mock.Mock()
+        if resolver is not None:
+            s._resolver = resolver
+        return s
+
+    def _poll(self, s, isdir):
+        with (
+            mock.patch('src.schedulers.watcher.os.path.isfile', return_value=True),
+            mock.patch('src.schedulers.watcher.os.path.getmtime', return_value=100.0),
+            mock.patch('src.schedulers.watcher.os.path.isdir', side_effect=isdir),
+        ):
+            s._check_config_file_changes()
+
+    def test_late_appearing_path_is_watched_and_fed(self):
+        from src.schedulers.watcher import _Watch
+
+        existing_watch = mock.Mock(name='existing_watch')
+        s = self._scheduler(['/existing', '/appeared'], watches={'/existing': _Watch(existing_watch, False)})
+        self._poll(s, lambda p: p in ('/existing', '/appeared'))
+
+        s.observer.schedule.assert_called_once()
+        self.assertEqual(s.observer.schedule.call_args[0][1], '/appeared')
+        self.assertIn('/appeared', s._watches)
+        s._feed_existing.assert_called_once_with('/appeared', 'video', 1)
+
+    def test_still_missing_path_is_not_watched(self):
+        s = self._scheduler(['/missing'])
+        self._poll(s, lambda _p: False)
+        s.observer.schedule.assert_not_called()
+        s._feed_existing.assert_not_called()
+
+    def test_late_paths_are_added_in_bounded_batches(self):
+        from src.schedulers.watcher import DEGRADE_BATCH
+
+        paths = [f'/late{i}' for i in range(DEGRADE_BATCH + 3)]
+        s = self._scheduler(paths)
+        self._poll(s, lambda _p: True)
+        self.assertEqual(s.observer.schedule.call_count, DEGRADE_BATCH)
+        self.assertEqual(len(s._watches), DEGRADE_BATCH)
+
+        self._poll(s, lambda _p: True)
+        self.assertEqual(s.observer.schedule.call_count, len(paths))
+        self.assertEqual(len(s._watches), len(paths))
+
+    def test_late_recursive_parent_preserves_explicit_non_recursive_child(self):
+        from src.config_file import Resolver
+
+        child_watch = mock.Mock(name='child_watch')
+        s = self._scheduler(
+            ['/parent', '/parent/child'], watches={'/parent/child': _Watch(child_watch, False)}, recursive=False
+        )
+        s._resolver = Resolver(
+            Settings(
+                watch={
+                    'folders': [{'path': '/parent', 'recursive': True}, {'path': '/parent/child', 'recursive': False}]
+                }
+            )
+        )
+        self._poll(s, lambda _p: True)
+
+        s.observer.schedule.assert_called_once()
+        args, kwargs = s.observer.schedule.call_args
+        self.assertEqual(args[1], '/parent')
+        self.assertTrue(kwargs['recursive'])
+        self.assertIn('/parent', s._watches)
+        self.assertIn('/parent/child', s._watches)
+        s.observer.unschedule.assert_not_called()
+
+    def test_late_recursive_parent_removes_collapsed_child_watch(self):
+        from src.schedulers.watcher import _Watch
+
+        child_watch = mock.Mock(name='child_watch')
+        s = self._scheduler(
+            ['/parent', '/parent/child'], watches={'/parent/child': _Watch(child_watch, False)}, recursive=True
+        )
+        self._poll(s, lambda _p: True)
+
+        s.observer.schedule.assert_called_once()
+        self.assertEqual(s.observer.schedule.call_args[0][1], '/parent')
+        self.assertIn('/parent', s._watches)
+        self.assertNotIn('/parent/child', s._watches)
+        s.observer.unschedule.assert_called_once_with(child_watch)
+
+    def test_reconcile_uses_per_path_recursive_flag_and_collapse(self):
+        from src.config_file import Resolver
+
+        resolver = Resolver(Settings(watch={'folders': [{'path': '/parent', 'recursive': True}]}))
+        s = self._scheduler(['/parent', '/parent/child'], recursive=False, resolver=resolver)
+        self._poll(s, lambda _p: True)
+
+        s.observer.schedule.assert_called_once()
+        args, kwargs = s.observer.schedule.call_args
+        self.assertEqual(args[1], '/parent')
+        self.assertTrue(kwargs['recursive'])
+        self.assertNotIn('/parent/child', s._watches)
+
+    def test_reconcile_does_not_repeat_collapse_info_log(self):
+        from src.config_file import Resolver
+        from src.schedulers import watcher as watcher_module
+
+        resolver = Resolver(Settings(watch={'folders': [{'path': '/parent', 'recursive': True}]}))
+        s = self._scheduler(['/parent', '/parent/child'], recursive=False, resolver=resolver)
+        with mock.patch.object(watcher_module.logger, 'info') as info:
+            self._poll(s, lambda _p: True)
+        self.assertFalse(any(call.args and 'collapsed' in str(call.args[0]) for call in info.call_args_list))
+
+    def test_reload_collapses_nested_paths_under_recursive_parent(self):
+        s = self._scheduler([], recursive=True)
+        s._config_is_toml = True
+        settings = Settings(watch={'folders': [{'path': '/parent'}, {'path': '/parent/child'}]})
+        with (
+            mock.patch('src.schedulers.watcher.os.path.isfile', return_value=True),
+            mock.patch('src.schedulers.watcher.os.path.getmtime', return_value=200.0),
+            mock.patch('src.schedulers.watcher.os.path.isdir', return_value=True),
+            mock.patch('src.schedulers.watcher.load_settings', return_value=settings),
+        ):
+            s._check_config_file_changes()
+
+        s.observer.schedule.assert_called_once()
+        args, kwargs = s.observer.schedule.call_args
+        self.assertEqual(args[1], '/parent')
+        self.assertTrue(kwargs['recursive'])
+        self.assertEqual(set(s._watches), {'/parent'})
+
+    def test_schedule_failure_falls_back_to_polling_and_does_not_retry_fsevents(self):
+        from src.schedulers import watcher as watcher_module
+
+        s = self._scheduler(['/late'])
+        s.observer.schedule.side_effect = RuntimeError('fsevents failed')
+        fake_polling = mock.Mock()
+        fake_polling.schedule.return_value = mock.Mock(name='poll_watch')
+        with (
+            mock.patch.object(watcher_module, 'PollingObserver', return_value=fake_polling),
+            mock.patch.object(watcher_module.logger, 'warning') as warn,
+        ):
+            self._poll(s, lambda _p: True)
+            self._poll(s, lambda _p: True)
+
+        s.observer.schedule.assert_called_once()
+        fake_polling.start.assert_called_once()
+        fake_polling.schedule.assert_called_once()
+        s._feed_existing.assert_called_once_with('/late', 'video', 1)
+        self.assertIn('/late', s._watches)
+        self.assertTrue(s._watches['/late'].polled)
+        self.assertIs(s._watches['/late'].watch, fake_polling.schedule.return_value)
+        self.assertEqual(warn.call_count, 1)
+
+    def test_schedule_failure_fallback_evicts_collapsed_child(self):
+        from src.schedulers import watcher as watcher_module
+
+        child_watch = mock.Mock(name='child_watch')
+        s = self._scheduler(
+            ['/parent', '/parent/child'], watches={'/parent/child': _Watch(child_watch, False)}, recursive=True
+        )
+        s.observer.schedule.side_effect = RuntimeError('fsevents failed')
+        fake_polling = mock.Mock()
+        fake_polling.schedule.return_value = mock.Mock(name='poll_watch')
+        with mock.patch.object(watcher_module, 'PollingObserver', return_value=fake_polling):
+            self._poll(s, lambda _p: True)
+
+        s.observer.schedule.assert_called_once()
+        fake_polling.schedule.assert_called_once()
+        args, kwargs = fake_polling.schedule.call_args
+        self.assertEqual(args[1], '/parent')
+        self.assertTrue(kwargs['recursive'])
+        self.assertIn('/parent', s._watches)
+        self.assertTrue(s._watches['/parent'].polled)
+        self.assertNotIn('/parent/child', s._watches)
+        s.observer.unschedule.assert_called_once_with(child_watch)
+        s._feed_existing.assert_called_once_with('/parent', 'video', 1)
+
+    def test_reload_recursive_parent_evicts_existing_collapsed_child(self):
+        child_watch = mock.Mock(name='child_watch')
+        s = self._scheduler([], watches={'/parent/child': _Watch(child_watch, False)}, recursive=True)
+        with (
+            mock.patch('src.schedulers.watcher.os.path.isfile', return_value=True),
+            mock.patch('src.schedulers.watcher.os.path.getmtime', return_value=200.0),
+            mock.patch('src.schedulers.watcher.os.path.isdir', return_value=True),
+            mock.patch('src.schedulers.watcher.parse_folder_file', return_value=['/parent', '/parent/child']),
+        ):
+            s._check_config_file_changes()
+
+        s.observer.schedule.assert_called_once()
+        args, kwargs = s.observer.schedule.call_args
+        self.assertEqual(args[1], '/parent')
+        self.assertTrue(kwargs['recursive'])
+        self.assertIn('/parent', s._watches)
+        self.assertNotIn('/parent/child', s._watches)
+        s.observer.unschedule.assert_called_once_with(child_watch)
+        s._feed_existing.assert_called_once_with('/parent', 'video', 1)
+
+    def test_reload_feed_failure_does_not_drop_other_new_paths(self):
+        s = self._scheduler([])
+        s._feed_existing.side_effect = RuntimeError('feed failed')
+        with (
+            mock.patch('src.schedulers.watcher.os.path.isfile', return_value=True),
+            mock.patch('src.schedulers.watcher.os.path.getmtime', return_value=200.0),
+            mock.patch('src.schedulers.watcher.os.path.isdir', return_value=True),
+            mock.patch('src.schedulers.watcher.parse_folder_file', return_value=['/a', '/b']),
+            mock.patch('src.schedulers.watcher.logger.exception') as log_exc,
+        ):
+            s._check_config_file_changes()
+
+        self.assertEqual(set(s._watches), {'/a', '/b'})
+        self.assertEqual(s.observer.schedule.call_count, 2)
+        self.assertEqual(log_exc.call_count, 2)
+
+    def test_reload_removed_path_is_not_resurrected_by_unchanged_mtime_reconcile(self):
+        watch_a = mock.Mock(name='watch_a')
+        watch_b = mock.Mock(name='watch_b')
+        s = self._scheduler(['/a', '/b'], watches={'/a': _Watch(watch_a, False), '/b': _Watch(watch_b, False)})
+        with (
+            mock.patch('src.schedulers.watcher.os.path.isfile', return_value=True),
+            mock.patch('src.schedulers.watcher.os.path.getmtime', return_value=200.0),
+            mock.patch('src.schedulers.watcher.os.path.isdir', return_value=True),
+            mock.patch('src.schedulers.watcher.parse_folder_file', return_value=['/a']),
+        ):
+            s._check_config_file_changes()
+
+        self.assertEqual(s._configured_paths, ('/a',))
+        self.assertNotIn('/b', s._watches)
+        s.observer.unschedule.assert_called_once_with(watch_b)
+        self.assertEqual(s._config_mtime, 200.0)
+
+        with (
+            mock.patch('src.schedulers.watcher.os.path.isfile', return_value=True),
+            mock.patch('src.schedulers.watcher.os.path.getmtime', return_value=200.0),
+            mock.patch('src.schedulers.watcher.os.path.isdir', return_value=True),
+        ):
+            s._check_config_file_changes()
+
+        s.observer.schedule.assert_not_called()
+        self.assertNotIn('/b', s._watches)
+
 
 def test_signal_handler_detaches_instead_of_waiting():
     """SIGTERM 必须立即脱手: 不等在飞批次 (旧实现无限等 -> 进程不退 -> 单实例守卫

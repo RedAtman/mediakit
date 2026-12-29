@@ -203,6 +203,8 @@ class WatcherScheduler:
         self._last_audit: float = 0.0
         # 唯一真相: 配置里每个被监视的目录一条记录 (见 _Watch)
         self._watches: dict[str, _Watch] = {}
+        # 配置里声明的完整目录列表 (含启动时还不存在的目录), 用于轮询补齐晚出现的目录
+        self._configured_paths: tuple[str, ...] = ()
         # FSEvents 流建不起来时的兜底 observer (见 _audit_watches)
         self.fallback_observer: PollingObserver | None = None
         self._poll_failed: set[str] = set()
@@ -598,7 +600,10 @@ class WatcherScheduler:
 
         folders_mtime = self._mtime_of(self._folders_file)
         if current_mtime == self._config_mtime and folders_mtime == self._folders_mtime:
-            logger.debug('Config monitoring: mtime unchanged (%s), skipping', self._config_mtime)
+            # 配置 mtime 没变不代表目录集合没变: 启动时不存在、后来才创建的已配置目录
+            # 不会触发 mtime 变化, 必须每轮补查, 否则会一直处于未监控状态.
+            logger.debug('Config monitoring: mtime unchanged (%s); reconciling configured paths', self._config_mtime)
+            self._reconcile_configured_paths()
             return
 
         logger.info(
@@ -622,10 +627,13 @@ class WatcherScheduler:
             logger.warning('Failed to parse config file %s: %s. Keeping current watches.', self._config_filepath, exc)
             return
 
-        new_valid = {p for p in raw_paths if os.path.isdir(p)}
+        existing = [p for p in raw_paths if os.path.isdir(p)]
+        new_valid = set(self._collapse_recursive_paths(existing, self._recursive))
+        existing_set = set(existing)
         for p in raw_paths:
-            if p not in new_valid:
+            if p not in existing_set:
                 logger.warning('New config path does not exist, skipping: %s', p)
+        self._configured_paths = tuple(raw_paths)
 
         old = self._watched_paths
         to_remove = old - new_valid
@@ -653,7 +661,10 @@ class WatcherScheduler:
                 )
                 self._setup_multi_observer(sorted(to_add), self._recursive, self._media_type, self._max_workers)
                 for path in to_add:
-                    self._feed_existing(path, self._media_type, self._max_workers)
+                    try:
+                        self._feed_existing(path, self._media_type, self._max_workers)
+                    except Exception:  # noqa: BLE001 — 一个目录扫描失败不该带走事件循环
+                        logger.exception('Failed to feed existing media for newly watched path %s', path)
             else:
                 logger.info('Config monitoring: observer not initialized and no new valid paths; nothing to do')
             self._config_mtime = current_mtime
@@ -665,19 +676,88 @@ class WatcherScheduler:
             logger.info('Stopped watching (removed from config): %s', path)
 
         for path in to_add:
-            if not os.path.isdir(path):
-                logger.warning('Cannot watch new config path (not a directory): %s', path)
-                continue
-            path_recursive = self._resolver.recursive_for(path, self._recursive)
-            watch = self.observer.schedule(self._handler, path, recursive=path_recursive)
-            self._watches[path] = _Watch(watch, path_recursive)
-            logger.info('Started watching (added from config): %s (recursive=%s)', path, path_recursive)
-            self._feed_existing(
-                path, _processing_media_type(self._resolver.media_type_for(path, self._media_type)), self._max_workers
-            )
+            self._add_configured_watch(path, new_valid)
 
         self._config_mtime = current_mtime
         self._folders_mtime = folders_mtime
+
+    def _add_configured_watch(self, path: str, desired_paths: set[str]) -> None:
+        """Schedule one newly available configured directory on the main observer.
+
+        Shared by config reload and late-directory reconcile so both paths keep the
+        same failure semantics: a schedule error falls back to the polling observer
+        (never retrying FSEvents every tick), recursive parents only evict nested
+        children that are not themselves desired, and a feed failure is contained.
+        """
+        if not os.path.isdir(path):
+            logger.warning('Cannot watch configured path (not a directory): %s', path)
+            return
+        path_recursive = self._resolver.recursive_for(path, self._recursive)
+        try:
+            watch = self.observer.schedule(self._handler, path, recursive=path_recursive)
+        except Exception as exc:  # noqa: BLE001 — 单个目录失败不该拖垮事件循环
+            logger.warning(
+                'Failed to watch configured path %s on FSEvents observer; falling back to polling: %s: %s',
+                path,
+                type(exc).__name__,
+                exc,
+            )
+            self._poll({path: path_recursive})
+            if path not in self._watches:
+                # 兜底 observer 也没起来: 保留记录让审计继续处理, 避免每轮重试主 observer
+                self._watches[path] = _Watch(None, path_recursive, polled=True)
+        else:
+            self._watches[path] = _Watch(watch, path_recursive)
+            logger.info('Started watching configured path: %s (recursive=%s)', path, path_recursive)
+        if path_recursive:
+            prefix = path.rstrip(os.sep) + os.sep
+            for child in sorted(
+                p for p in self._watches if p != path and p.startswith(prefix) and p not in desired_paths
+            ):
+                self._forget(child)
+                logger.info('Stopped watching nested path covered by recursive parent: %s', child)
+        try:
+            self._feed_existing(
+                path, _processing_media_type(self._resolver.media_type_for(path, self._media_type)), self._max_workers
+            )
+        except Exception:  # noqa: BLE001 — 一个目录扫描失败不该带走事件循环
+            logger.exception('Failed to feed existing media for newly watched path %s', path)
+
+    def _collapse_recursive_paths(
+        self, valid_paths: list[str], recursive: bool, *, log_collapse: bool = True
+    ) -> list[str]:
+        """Recursive watches cover their subtree; keep one stream per covered tree."""
+        recursive_paths = [p for p in valid_paths if self._resolver.recursive_for(p, recursive)]
+        if not recursive_paths:
+            return valid_paths
+        collapsed = collapse_nested(recursive_paths)
+        if log_collapse and len(collapsed) != len(recursive_paths):
+            logger.info('Recursive watch: collapsed %d nested path(s)', len(recursive_paths) - len(collapsed))
+        return [p for p in valid_paths if p not in recursive_paths] + collapsed
+
+    def _reconcile_configured_paths(self) -> None:
+        """Watch configured directories that became available after startup/config reload.
+
+        A directory that was missing at startup (Dropbox/network materialization, a late
+        mkdir, or a config list loaded before the directory exists) has no mtime event to
+        wake the reconciler. Polling the configured list itself closes that gap without
+        requiring a config edit or daemon restart.
+        """
+        if not self._configured_paths or self.observer is None or self._handler is None:
+            return
+        existing = [p for p in self._configured_paths if os.path.isdir(p)]
+        desired = self._collapse_recursive_paths(existing, self._recursive, log_collapse=False)
+        to_add = [p for p in desired if p not in self._watches]
+        if not to_add:
+            return
+        if len(to_add) > DEGRADE_BATCH:
+            logger.debug(
+                'Newly available configured folders: scheduling %d of %d this tick', DEGRADE_BATCH, len(to_add)
+            )
+            to_add = to_add[:DEGRADE_BATCH]
+        desired_set = set(desired)
+        for path in to_add:
+            self._add_configured_watch(path, desired_set)
 
     def _forget(self, path: str) -> None:
         """把一个目录从登记表里去掉, 并按归属把 watch 从对的 observer 上摘下来.
@@ -885,12 +965,7 @@ class WatcherScheduler:
         if missing:
             logger.warning('%d of %d configured folders do not exist: %s', len(missing), len(configured), missing[:5])
 
-        recursive_paths = [p for p in valid_paths if self._resolver.recursive_for(p, recursive)]
-        if recursive_paths:
-            collapsed = collapse_nested(recursive_paths)
-            if len(collapsed) != len(recursive_paths):
-                logger.info('Recursive watch: collapsed %d nested path(s)', len(recursive_paths) - len(collapsed))
-            valid_paths = [p for p in valid_paths if p not in recursive_paths] + collapsed
+        valid_paths = self._collapse_recursive_paths(valid_paths, recursive)
         return configured, valid_paths
 
     @staticmethod
@@ -971,6 +1046,7 @@ class WatcherScheduler:
             self._folders_file = os.path.normpath(os.path.expanduser(listed)) if listed else None
             self._folders_mtime = self._mtime_of(self._folders_file)
             raw_paths, valid_paths = self._resolve_config_paths(self._resolver.paths(), recursive)
+            self._configured_paths = tuple(raw_paths)
         else:
             # 同一进程内二次 core() 时, 上一次的 TOML 标志必须清掉, 否则热重载会拿纯文本
             # 清单去 TOML 解析
@@ -978,6 +1054,7 @@ class WatcherScheduler:
             self._folders_file = None
             self._folders_mtime = None
             raw_paths, valid_paths, config_filepath = self._resolve_watch_paths(folder_path, folder_file, recursive)
+            self._configured_paths = tuple(raw_paths)
 
         # --- State initialization for dynamic config monitoring ---
         # _watches 由 _setup_observer / _setup_multi_observer 建立 (_watched_paths 是它的投影)
