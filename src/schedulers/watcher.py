@@ -1,3 +1,4 @@
+from collections.abc import Iterable
 from concurrent.futures import Future
 from contextlib import suppress
 from dataclasses import dataclass
@@ -110,6 +111,9 @@ class _WatchEventHandler(FileSystemEventHandler):
         self._startup_generation = 0
         self._startup_cancelled = False
         self._pending: dict[str, str] = {}
+        # 晚加目录 feed 窗口内, 属于活动 feed root 的事件暂存在这里, 最外层 feed 结束时排空.
+        # 其它目录的事件不进这里, 照常进 DebounceBuffer.
+        self._feed_pending: dict[str, str] = {}
         # 路径 -> 记录时的 (st_dev, st_ino, mtime_ns, size). 只靠"路径出现过"会把积压期间
         # 被真正改写的文件也吞掉; 带 inode 才能区分"同一份文件"和"删掉后同大小同 mtime
         # 重建的新文件"
@@ -118,6 +122,11 @@ class _WatchEventHandler(FileSystemEventHandler):
         # 巡检期间结束推迟: dispatch 仍把事件放入 _pending, 由 end_startup_deferral
         # 循环收尾, 避免排空期间与并发 dispatch 重复入队
         self._startup_draining = False
+        # 晚加/reconcile 目录的 feed 扫描窗口: 每个窗口是一帧, 帧内保存多个 root.
+        # 每帧的 root 同时保存 canonical realpath 与 lexical abspath, 兼容符号链接 root/leaf;
+        # 只有事件路径落在活动 root 下才暂存, 不推迟其它被监视目录的事件.
+        # 最外层帧结束才排空并重新起算 TTL.
+        self._feed_frames: list[list[tuple[str, str]]] = []
 
     def include_categories(self, path: str) -> list[str]:
         return list(self._categories_for(path))
@@ -141,22 +150,25 @@ class _WatchEventHandler(FileSystemEventHandler):
             self._startup_handled_expires_at = None
             self._startup_draining = False
 
+    def _recording_enabled_locked(self) -> bool:
+        return not self._startup_cancelled and (self._deferring or bool(self._feed_frames))
+
     def record_startup_handled(self, path: str | None) -> None:
-        """记录启动积压实际拥有的文件 (路径 + 指纹); 只在推迟窗口内生效."""
+        """记录启动积压/晚加目录 feed 实际拥有的文件 (路径 + 指纹)."""
         if not path:
             return
-        # 先做无文件系统调用的廉价检查: 热重载/reconcile 在推迟结束后仍会调用这里
+        # 先做无文件系统调用的廉价检查: 热重载/reconcile 在窗口外仍会调用这里
         with self._startup_lock:
-            if not self._deferring:
+            if not self._recording_enabled_locked():
                 return
             generation = self._startup_generation
         normalized = _normalized_path(path)
         fingerprint = self._fingerprint(normalized)
-        # 文件此刻不存在就不能记: 积压期间新建出来的同名文件必须走延迟事件
+        # 文件此刻不存在就不能记: 扫描期间新建出来的同名文件必须走延迟事件
         if fingerprint is None:
             return
         with self._startup_lock:
-            if not self._deferring or generation != self._startup_generation:
+            if generation != self._startup_generation or not self._recording_enabled_locked():
                 return
             self._expire_startup_handled_locked()
             if normalized not in self._startup_handled and len(self._startup_handled) >= STARTUP_HANDLED_MAX:
@@ -171,16 +183,35 @@ class _WatchEventHandler(FileSystemEventHandler):
         self._startup_handled_expires_at = None
         return True
 
-    def _startup_handled_blocks(self, normalized: str, *, generation: int) -> bool:
-        """该路径是否仍被积压指纹表抑制. stat 在锁外, 锁内只做状态/指纹比较."""
+    def _arm_startup_handled_ttl_locked(self) -> None:
+        """指纹表非空就从现在起算 TTL, 空表清掉 deadline."""
+        if self._startup_handled:
+            self._startup_handled_expires_at = time.monotonic() + STARTUP_HANDLED_TTL_SECONDS
+        else:
+            self._startup_handled_expires_at = None
+
+    def _startup_event_suppressed(self, normalized: str, *, generation: int) -> bool:
+        """该事件是否应被抑制.
+
+        返回 True: 已取消/代号失效, 或指纹表里未变/已消失的已处理路径.
+        返回 False: 无记录, 或指纹已变 (记录被弹出, 事件正常放行).
+        stat 在锁外, 锁内只做状态/指纹比较.
+        """
         with self._startup_lock:
             if self._startup_cancelled or generation != self._startup_generation:
                 return True
             if self._expire_startup_handled_locked():
                 return False
             recorded = self._startup_handled.get(normalized)
+        if recorded is None:
+            # 第一次查无记录时再锁内复查一次: 并发 feed 可能刚把该路径记进去
+            with self._startup_lock:
+                if self._startup_cancelled or generation != self._startup_generation:
+                    return True
+                recorded = self._startup_handled.get(normalized)
             if recorded is None:
                 return False
+        # 并发写入的记录也走同一套指纹比较/墓碑/弹出逻辑, 不能只看到存在就吞掉变更
         current = self._fingerprint(normalized)
         with self._startup_lock:
             if self._startup_cancelled or generation != self._startup_generation:
@@ -217,15 +248,14 @@ class _WatchEventHandler(FileSystemEventHandler):
                     return
                 if not self._pending:
                     self._startup_draining = False
-                    if self._startup_handled:
-                        self._startup_handled_expires_at = time.monotonic() + STARTUP_HANDLED_TTL_SECONDS
+                    self._arm_startup_handled_ttl_locked()
                     break
                 pending = list(self._pending.values())
                 self._pending.clear()
             to_add: list[str] = []
             for path in pending:
                 normalized = _normalized_path(path)
-                if not self._startup_handled_blocks(normalized, generation=generation):
+                if not self._startup_event_suppressed(normalized, generation=generation):
                     to_add.append(path)
             for path in to_add:
                 self.debounce_buffer.add(path)
@@ -240,6 +270,100 @@ class _WatchEventHandler(FileSystemEventHandler):
             self._pending.clear()
             self._startup_handled.clear()
             self._startup_handled_expires_at = None
+            self._feed_frames.clear()
+            self._feed_pending.clear()
+
+    @staticmethod
+    def _path_under_root(path: str, root: str) -> bool:
+        root_prefix = root.rstrip(os.sep) + os.sep
+        return path == root or path.startswith(root_prefix)
+
+    def _event_under_active_feed_root_locked(self, path: str, normalized: str) -> bool:
+        """事件是否落在活动 feed root 下 (锁内调用).
+
+        每帧同时保存 root 的 canonical realpath 与 lexical abspath:
+        事件 realpath 对比 canonical root, 事件 abspath 对比 lexical root,
+        这样 symlink root (如 macOS /tmp -> /private/tmp) 与 root 下的 symlink leaf 都能匹配.
+        """
+        lexical = os.path.abspath(path)
+        for frame in self._feed_frames:
+            for canonical_root, lexical_root in frame:
+                if self._path_under_root(normalized, canonical_root):
+                    return True
+                if self._path_under_root(lexical, lexical_root):
+                    return True
+        return False
+
+    def _park_event_locked(self, path: str, normalized: str) -> bool:
+        """锁内调用: 按当前推迟/feed 窗口暂存事件, 返回是否已暂存."""
+        if self._deferring or self._startup_draining:
+            self._pending.setdefault(normalized, path)
+            return True
+        if self._event_under_active_feed_root_locked(path, normalized):
+            self._feed_pending.setdefault(normalized, path)
+            return True
+        return False
+
+    def begin_feed_tracking(self, path: str | Iterable[str] | None = None) -> None:
+        """晚加目录扫描期间启用指纹记录; 不触碰启动推迟的代次/待放行状态.
+
+        feed 期间挂起既有 TTL deadline, 但保留未过期的旧记录; 已过期的先清掉.
+        path 可给单个 root 或 batch 的多个 root, 一起作为一帧压栈;
+        只暂存活动 root 下的竞态事件, 其它目录事件照常放行.
+        """
+        if path is None:
+            paths: list[str] = []
+        elif isinstance(path, str):
+            paths = [path]
+        else:
+            paths = list(path)
+        roots = [(_normalized_path(p), os.path.abspath(p)) for p in paths]
+        with self._startup_lock:
+            if not (self._deferring or self._startup_draining):
+                self._expire_startup_handled_locked()
+                self._startup_handled_expires_at = None
+            self._feed_frames.append(roots)
+
+    def end_feed_tracking(self) -> None:
+        """最外层 feed 结束时排空 scoped 待放行事件, 排空完成后才重新起算 TTL."""
+        pending: list[str] = []
+        generation = 0
+        drain = False
+        with self._startup_lock:
+            if self._feed_frames:
+                self._feed_frames.pop()
+            if not self._feed_frames:
+                if self._startup_cancelled:
+                    self._feed_pending.clear()
+                elif self._deferring or self._startup_draining:
+                    # 启动推迟接管事件: 把 scoped 暂存交还 _pending, 由启动排空统一处理
+                    self._pending.update(self._feed_pending)
+                    self._feed_pending.clear()
+                else:
+                    pending = list(self._feed_pending.values())
+                    self._feed_pending.clear()
+                    # 排空期间 deadline 保持 None, 避免大目录排空超过 TTL 时中途放行旧路径
+                    self._startup_handled_expires_at = None
+                    generation = self._startup_generation
+                    drain = True
+        if not drain:
+            return
+        for path in pending:
+            normalized = _normalized_path(path)
+            if self._startup_event_suppressed(normalized, generation=generation):
+                continue
+            with self._startup_lock:
+                if self._startup_cancelled or generation != self._startup_generation:
+                    return
+                if self._park_event_locked(path, normalized):
+                    continue
+            self.debounce_buffer.add(path)
+        with self._startup_lock:
+            if self._startup_cancelled or generation != self._startup_generation:
+                return
+            if self._feed_frames or self._deferring or self._startup_draining:
+                return
+            self._arm_startup_handled_ttl_locked()
 
     def dispatch(self, event):
         if event.is_directory:
@@ -268,30 +392,17 @@ class _WatchEventHandler(FileSystemEventHandler):
         with self._startup_lock:
             if self._startup_cancelled or generation != self._startup_generation:
                 return
-            if self._deferring or self._startup_draining:
-                self._pending.setdefault(normalized, path)
+            if self._park_event_locked(path, normalized):
                 return
-            if self._expire_startup_handled_locked():
-                recorded = None
-            else:
-                recorded = self._startup_handled.get(normalized)
-        # 积压结束后才被派发的迟到/排队启动事件也要过指纹表; 真正改写过的新内容
-        # 指纹已变, 会被放行
-        current = self._fingerprint(normalized) if recorded is not None else None
+        # 积压结束/晚加目录扫描结束后才被派发的迟到/排队事件也要过指纹表;
+        # 真正改写过的新内容指纹已变, 会被放行
+        if self._startup_event_suppressed(normalized, generation=generation):
+            return
         with self._startup_lock:
             if self._startup_cancelled or generation != self._startup_generation:
                 return
-            if self._deferring or self._startup_draining:
-                self._pending.setdefault(normalized, path)
+            if self._park_event_locked(path, normalized):
                 return
-            if self._expire_startup_handled_locked():
-                recorded_now = None
-            else:
-                recorded_now = self._startup_handled.get(normalized)
-            if recorded_now is not None:
-                if current is None or current == recorded_now:
-                    return
-                self._startup_handled.pop(normalized, None)
         self.debounce_buffer.add(path)
 
 
@@ -625,27 +736,30 @@ class WatcherScheduler:
         if self.observer is not None:
             self._backend.sync_observer(self.observer)
 
-    def _make_handler(self, media_type: str, max_workers: int, defer_startup_events: bool):
+    def _make_handler(self, media_type: str, max_workers: int):
         buffer = DebounceBuffer(
             calm_period=5.0,
             max_flush_interval=60.0,
             callback=partial(self._flush_callback, media_type=media_type, max_workers=max_workers),
         )
         tracker = FileStabilityTracker(sample_interval=1.0, stable_samples=3, timeout=30.0)
-        handler = _WatchEventHandler(
+        return _WatchEventHandler(
             buffer,
             tracker,
             lambda event_path: _include_categories(self._resolver.media_type_for(event_path, media_type)),
         )
+
+    def _install_handler(self, media_type: str, max_workers: int, defer_startup_events: bool = False):
+        handler = self._make_handler(media_type, max_workers)
+        self._handler = handler
         if defer_startup_events:
             handler.begin_startup_deferral()
-        self._handler = handler
         return handler
 
     def _setup_observer(
         self, path: str, recursive: bool, media_type: str, max_workers: int, *, defer_startup_events: bool = False
     ):
-        handler = self._make_handler(media_type, max_workers, defer_startup_events)
+        handler = self._install_handler(media_type, max_workers, defer_startup_events)
 
         self._retire_observer()
         self.observer = self._make_observer()
@@ -851,8 +965,7 @@ class WatcherScheduler:
                     len(to_add),
                 )
                 self._setup_multi_observer(sorted(to_add), self._recursive, self._media_type, self._max_workers)
-                for path in sorted(to_add):
-                    self._feed_configured_path(path)
+                self._feed_configured_paths(sorted(to_add))
             else:
                 logger.info('Config monitoring: observer not initialized and no new valid paths; nothing to do')
             self._config_mtime = current_mtime
@@ -865,8 +978,8 @@ class WatcherScheduler:
 
         feed_paths = [path for path in to_add if self._schedule_configured_watch(path, new_valid)]
         self._sync_observer()
-        for path in feed_paths:
-            self._feed_configured_path(path)
+        if feed_paths:
+            self._feed_configured_paths(feed_paths)
 
         self._config_mtime = current_mtime
         self._folders_mtime = folders_mtime
@@ -911,13 +1024,32 @@ class WatcherScheduler:
                 logger.info('Stopped watching nested path covered by recursive parent: %s', child)
         return True
 
-    def _feed_configured_path(self, path: str) -> None:
+    def _feed_configured_paths(self, paths: list[str]) -> None:
+        """Batch-feed late-added/reconciled dirs with all roots active for the whole batch.
+
+        Starting/ending one feed root per path lets an event for sibling B be forwarded
+        during A's scan before B's feed records it, duplicating work. One frame keeps
+        every batch root active until the last feed finishes, then drains once.
+        """
+        handler = self._handler
+        if handler is not None:
+            handler.begin_feed_tracking(paths)
         try:
-            self._feed_existing(
-                path, _processing_media_type(self._resolver.media_type_for(path, self._media_type)), self._max_workers
-            )
-        except Exception:  # noqa: BLE001 — 一个目录扫描失败不该带走事件循环
-            logger.exception('Failed to feed existing media for newly watched path %s', path)
+            for path in paths:
+                try:
+                    self._feed_existing(
+                        path,
+                        _processing_media_type(self._resolver.media_type_for(path, self._media_type)),
+                        self._max_workers,
+                    )
+                except Exception:  # noqa: BLE001 — 一个目录扫描失败不该带走事件循环
+                    logger.exception('Failed to feed existing media for newly watched path %s', path)
+        finally:
+            if handler is not None:
+                handler.end_feed_tracking()
+
+    def _feed_configured_path(self, path: str) -> None:
+        self._feed_configured_paths([path])
 
     def _collapse_recursive_paths(
         self, valid_paths: list[str], recursive: bool, *, log_collapse: bool = True
@@ -954,8 +1086,8 @@ class WatcherScheduler:
         desired_set = set(desired)
         feed_paths = [path for path in to_add if self._schedule_configured_watch(path, desired_set)]
         self._sync_observer()
-        for path in feed_paths:
-            self._feed_configured_path(path)
+        if feed_paths:
+            self._feed_configured_paths(feed_paths)
 
     def _forget(self, path: str) -> None:
         """把一个目录从登记表里去掉, 并按归属把 watch 从对的 observer 上摘下来.
@@ -1138,7 +1270,7 @@ class WatcherScheduler:
         *,
         defer_startup_events: bool = False,
     ):
-        handler = self._make_handler(media_type, max_workers, defer_startup_events)
+        handler = self._install_handler(media_type, max_workers, defer_startup_events)
 
         # New Observer + clear stale state so the dict matches what this Observer
         # actually schedules (callers may pass a subset when adding late paths).

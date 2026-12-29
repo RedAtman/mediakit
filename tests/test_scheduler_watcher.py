@@ -2595,3 +2595,567 @@ def test_feed_existing_records_scanned_and_scheduled_paths(tmp_path):
     handler.dispatch(FileCreatedEvent(str(row_path)))
     handler.end_startup_deferral()
     assert buffer.added == []
+
+
+def test_feed_configured_path_records_handled_and_dedupes_racing_events(tmp_path):
+    from types import SimpleNamespace
+
+    from watchdog.events import FileCreatedEvent
+
+    from src.schedulers import watcher as watcher_module
+    from src.schedulers.watcher import WatcherScheduler, _WatchEventHandler
+
+    feed_dir = tmp_path / 'feed'
+    feed_dir.mkdir()
+    other_dir = tmp_path / 'other'
+    other_dir.mkdir()
+    scanned_path = feed_dir / 'scanned.mp4'
+    row_path = feed_dir / 'row.mp4'
+    other_path = other_dir / 'other.mp4'
+    new_path = feed_dir / 'created-during-feed.mp4'
+    scanned_path.write_bytes(b'scanned')
+    row_path.write_bytes(b'row')
+    other_path.write_bytes(b'other')
+    row = SimpleNamespace(path=str(row_path), dirname=str(feed_dir), title='row', md5='md5-row')
+    forwarded_during_feed = []
+
+    class FakeFolder:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def scan_media(self):
+            return iter([SimpleNamespace(path=str(scanned_path))])
+
+        def compress_row_candidates(self):
+            new_path.write_bytes(b'new')
+            handler.dispatch(FileCreatedEvent(str(other_path)))
+            forwarded_during_feed.append(list(buffer.added))
+            return [row]
+
+        @staticmethod
+        def run___(**kwargs):
+            pass
+
+    buffer = _StartupDebounce()
+    handler = _WatchEventHandler(buffer, _StartupTracker())
+    scheduler = WatcherScheduler()
+    scheduler._handler = handler
+    with (
+        mock.patch.object(watcher_module, 'Folder', FakeFolder),
+        mock.patch.object(watcher_module, 'make_media', return_value=SimpleNamespace(path=str(row_path))),
+        mock.patch.object(scheduler, '_running_keys', return_value=set()),
+    ):
+        scheduler._feed_configured_path(str(feed_dir))
+
+    assert forwarded_during_feed == [[str(other_path)]], 'events outside the active feed root must not be deferred'
+    handled = {os.path.realpath(p) for p in handler._startup_handled}
+    assert handled == {os.path.realpath(str(scanned_path)), os.path.realpath(str(row_path))}
+    assert handler._startup_handled_expires_at is not None
+
+    handler.dispatch(FileCreatedEvent(str(scanned_path)))
+    handler.dispatch(FileCreatedEvent(str(row_path)))
+    assert buffer.added == [str(other_path)], 'unchanged scanned/scheduled paths must be deduped after feed'
+
+    handler.dispatch(FileCreatedEvent(str(new_path)))
+    assert buffer.added[-1] == str(new_path), 'file created during feed but never recorded must process'
+
+    scanned_path.write_bytes(b'changed-content')
+    handler.dispatch(FileCreatedEvent(str(scanned_path)))
+    assert buffer.added[-1] == str(scanned_path), 'changed file after feed must process'
+
+    row_path.unlink()
+    handler.dispatch(FileCreatedEvent(str(row_path)))
+    assert str(row_path) not in buffer.added, 'vanished recorded path must stay skipped'
+    row_path.write_bytes(b'recreated')
+    handler.dispatch(FileCreatedEvent(str(row_path)))
+    assert buffer.added[-1] == str(row_path), 'recreated path with a new fingerprint must process'
+
+
+def test_feed_tracking_ttl_skips_delayed_event_and_expires(tmp_path):
+    from watchdog.events import FileCreatedEvent
+
+    from src.schedulers import watcher as watcher_module
+    from src.schedulers.watcher import _WatchEventHandler
+
+    path = tmp_path / 'media.mp4'
+    path.write_bytes(b'one')
+    buffer = _StartupDebounce()
+    handler = _WatchEventHandler(buffer, _StartupTracker())
+    clock = 1000.0
+
+    with mock.patch.object(watcher_module.time, 'monotonic', side_effect=lambda: clock):
+        handler.begin_feed_tracking()
+        handler.record_startup_handled(str(path))
+        handler.end_feed_tracking()
+        assert handler._startup_handled_expires_at == clock + watcher_module.STARTUP_HANDLED_TTL_SECONDS
+        clock += watcher_module.STARTUP_HANDLED_TTL_SECONDS - 1
+        handler.dispatch(FileCreatedEvent(str(path)))
+        assert buffer.added == [], 'delayed event inside feed TTL stays skipped'
+        clock += 2
+        handler.dispatch(FileCreatedEvent(str(path)))
+        assert buffer.added == [str(path)], 'expired feed fingerprint must not suppress later events'
+
+
+def test_feed_tracking_does_not_clobber_startup_deferral_or_restart_after_cancel(tmp_path):
+    from watchdog.events import FileCreatedEvent
+
+    from src.schedulers import watcher as watcher_module
+    from src.schedulers.watcher import _WatchEventHandler
+
+    handled = tmp_path / 'handled.mp4'
+    handled.write_bytes(b'handled')
+    buffer = _StartupDebounce()
+    handler = _WatchEventHandler(buffer, _StartupTracker())
+    clock = 1000.0
+
+    with mock.patch.object(watcher_module.time, 'monotonic', side_effect=lambda: clock):
+        handler.begin_startup_deferral()
+        generation = handler._startup_generation
+        handler.record_startup_handled(str(handled))
+        handler.begin_feed_tracking()
+        handler.end_feed_tracking()
+        assert handler._startup_generation == generation
+        assert handler._startup_handled_expires_at is None, 'feed end must not start TTL during startup deferral'
+        assert os.path.realpath(str(handled)) in handler._startup_handled
+        handler.end_startup_deferral()
+        assert handler._startup_handled_expires_at == clock + watcher_module.STARTUP_HANDLED_TTL_SECONDS
+        handler.dispatch(FileCreatedEvent(str(handled)))
+        assert buffer.added == []
+
+        handler.cancel_startup_deferral()
+        handler.begin_feed_tracking()
+        handler.record_startup_handled(str(handled))
+        handler.end_feed_tracking()
+        assert handler._startup_handled == {}, 'recording must stay disabled while cancelled'
+        handler.dispatch(FileCreatedEvent(str(handled)))
+        assert buffer.added == [], 'cancelled handler must stay suppressed'
+
+
+def test_feed_tracking_begin_suspends_deadline_and_end_arms_fresh_ttl(tmp_path):
+    from watchdog.events import FileCreatedEvent
+
+    from src.schedulers import watcher as watcher_module
+    from src.schedulers.watcher import _WatchEventHandler
+
+    old_path = tmp_path / 'old.mp4'
+    new_path = tmp_path / 'new.mp4'
+    old_path.write_bytes(b'old')
+    new_path.write_bytes(b'new')
+    buffer = _StartupDebounce()
+    handler = _WatchEventHandler(buffer, _StartupTracker())
+    clock = [1000.0]
+    ttl = watcher_module.STARTUP_HANDLED_TTL_SECONDS
+
+    with mock.patch.object(watcher_module.time, 'monotonic', side_effect=lambda: clock[0]):
+        handler.begin_feed_tracking()
+        handler.record_startup_handled(str(old_path))
+        handler.end_feed_tracking()
+        assert handler._startup_handled_expires_at == 1000.0 + ttl
+
+        # 第二次 feed 在旧 deadline 之前开始: deadline 挂起但不能丢旧记录
+        clock[0] = 1250.0
+        handler.begin_feed_tracking()
+        assert handler._startup_handled_expires_at is None
+        handler.record_startup_handled(str(new_path))
+        # 跨过旧 deadline: 旧 deadline 已挂起, 不能把当前 feed 记录清掉
+        clock[0] = 1350.0
+        handler.end_feed_tracking()
+        assert handler._startup_handled_expires_at == 1350.0 + ttl
+        expected = {os.path.realpath(str(old_path)), os.path.realpath(str(new_path))}
+        assert set(handler._startup_handled) == expected
+
+        handler.dispatch(FileCreatedEvent(str(new_path)))
+        assert buffer.added == [], 'delayed event for new feed record stays skipped'
+
+        # 真正过期的旧记录在下次 feed 开始时清掉, 空表不设 deadline
+        clock[0] = 2000.0
+        handler.begin_feed_tracking()
+        assert handler._startup_handled == {}
+        assert handler._startup_handled_expires_at is None
+        handler.end_feed_tracking()
+        assert handler._startup_handled_expires_at is None
+
+
+def test_nested_feed_tracking_only_arms_ttl_when_outermost_ends(tmp_path):
+    from src.schedulers import watcher as watcher_module
+    from src.schedulers.watcher import _WatchEventHandler
+
+    path = tmp_path / 'nested.mp4'
+    path.write_bytes(b'nested')
+    buffer = _StartupDebounce()
+    handler = _WatchEventHandler(buffer, _StartupTracker())
+    clock = [1000.0]
+
+    with mock.patch.object(watcher_module.time, 'monotonic', side_effect=lambda: clock[0]):
+        handler.begin_feed_tracking()
+        handler.begin_feed_tracking()
+        handler.record_startup_handled(str(path))
+        handler.end_feed_tracking()
+        assert handler._startup_handled_expires_at is None
+        handler.end_feed_tracking()
+        assert handler._startup_handled_expires_at == 1000.0 + watcher_module.STARTUP_HANDLED_TTL_SECONDS
+
+
+def test_startup_event_suppressed_rechecks_after_first_miss(tmp_path):
+    from watchdog.events import FileCreatedEvent
+
+    from src.schedulers.watcher import _WatchEventHandler
+
+    path = tmp_path / 'race.mp4'
+    path.write_bytes(b'race')
+    buffer = _StartupDebounce()
+    handler = _WatchEventHandler(buffer, _StartupTracker())
+    fingerprint = _WatchEventHandler._fingerprint(str(path))
+
+    class RacingHandled(dict):
+        def get(self, key, default=None):
+            value = super().get(key, default)
+            if value is None and key not in self:
+                # 模拟第一次锁内查无记录后, 并发 feed 在第二次锁内复查前记入该路径
+                self[key] = fingerprint
+            return value
+
+    handler._startup_handled = RacingHandled()
+    handler.dispatch(FileCreatedEvent(str(path)))
+    assert buffer.added == [], 'concurrent feed record discovered on second locked lookup must suppress'
+
+
+def test_startup_event_suppressed_recheck_compares_fingerprint_and_pops_stale(tmp_path):
+    from watchdog.events import FileCreatedEvent
+
+    from src.schedulers.watcher import _WatchEventHandler
+
+    path = tmp_path / 'stale-race.mp4'
+    path.write_bytes(b'one')
+    stale_fingerprint = _WatchEventHandler._fingerprint(str(path))
+    path.write_bytes(b'changed-content')
+    buffer = _StartupDebounce()
+    handler = _WatchEventHandler(buffer, _StartupTracker())
+    normalized = os.path.realpath(str(path))
+
+    class RacingStaleHandled(dict):
+        def get(self, key, default=None):
+            value = super().get(key, default)
+            if value is None and key not in self:
+                # 模拟第一次查无记录后, 并发 feed 记下变更前的旧指纹
+                self[key] = stale_fingerprint
+            return value
+
+    handler._startup_handled = RacingStaleHandled()
+    handler.dispatch(FileCreatedEvent(str(path)))
+    assert buffer.added == [str(path)], 'concurrent stale record must not suppress a changed file'
+    assert normalized not in handler._startup_handled, 'stale record must be popped when fingerprint differs'
+
+
+def test_late_feed_defers_existing_file_event_during_scan_until_skipped(tmp_path):
+    from types import SimpleNamespace
+
+    from watchdog.events import FileCreatedEvent
+
+    from src.schedulers import watcher as watcher_module
+    from src.schedulers.watcher import WatcherScheduler, _WatchEventHandler
+
+    scanned_path = tmp_path / 'scanned.mp4'
+    scanned_path.write_bytes(b'scanned')
+    buffer = _StartupDebounce()
+    handler = _WatchEventHandler(buffer, _StartupTracker())
+    scheduler = WatcherScheduler()
+    scheduler._handler = handler
+    during_scan = []
+
+    class FakeFolder:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def scan_media(self):
+            handler.dispatch(FileCreatedEvent(str(scanned_path)))
+            during_scan.append(list(buffer.added))
+            return iter([SimpleNamespace(path=str(scanned_path))])
+
+        def compress_row_candidates(self):
+            return []
+
+        @staticmethod
+        def run___(**kwargs):
+            pass
+
+    with mock.patch.object(watcher_module, 'Folder', FakeFolder):
+        scheduler._feed_configured_path(str(tmp_path))
+
+    assert during_scan == [[]], 'event during scan must be deferred while its feed root is active'
+    assert buffer.added == [], 'scanned file recorded after the event must be skipped when feed ends'
+
+
+def test_late_feed_defers_and_processes_new_file_event_created_during_scan(tmp_path):
+    from watchdog.events import FileCreatedEvent
+
+    from src.schedulers import watcher as watcher_module
+    from src.schedulers.watcher import WatcherScheduler, _WatchEventHandler
+
+    new_path = tmp_path / 'new.mp4'
+    buffer = _StartupDebounce()
+    handler = _WatchEventHandler(buffer, _StartupTracker())
+    scheduler = WatcherScheduler()
+    scheduler._handler = handler
+    during_scan = []
+
+    class FakeFolder:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def scan_media(self):
+            new_path.write_bytes(b'new')
+            handler.dispatch(FileCreatedEvent(str(new_path)))
+            during_scan.append(list(buffer.added))
+            return []
+
+        def compress_row_candidates(self):
+            return []
+
+        @staticmethod
+        def run___(**kwargs):
+            pass
+
+    with mock.patch.object(watcher_module, 'Folder', FakeFolder):
+        scheduler._feed_configured_path(str(tmp_path))
+
+    assert during_scan == [[]], 'new file event during scan must be deferred'
+    assert buffer.added == [str(new_path)], 'new file created during scan must process after feed drains'
+
+
+def test_late_feed_forwards_event_for_other_watched_directory(tmp_path):
+    from watchdog.events import FileCreatedEvent
+
+    from src.schedulers import watcher as watcher_module
+    from src.schedulers.watcher import WatcherScheduler, _WatchEventHandler
+
+    feed_dir = tmp_path / 'feed'
+    feed_dir.mkdir()
+    other_path = tmp_path / 'other' / 'other.mp4'
+    other_path.parent.mkdir()
+    other_path.write_bytes(b'other')
+    buffer = _StartupDebounce()
+    handler = _WatchEventHandler(buffer, _StartupTracker())
+    scheduler = WatcherScheduler()
+    scheduler._handler = handler
+    during_scan = []
+
+    class FakeFolder:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def scan_media(self):
+            handler.dispatch(FileCreatedEvent(str(other_path)))
+            during_scan.append(list(buffer.added))
+            return []
+
+        def compress_row_candidates(self):
+            return []
+
+        @staticmethod
+        def run___(**kwargs):
+            pass
+
+    with mock.patch.object(watcher_module, 'Folder', FakeFolder):
+        scheduler._feed_configured_path(str(feed_dir))
+
+    assert during_scan == [[str(other_path)]], 'event outside the active feed root must not be deferred'
+    assert buffer.added == [str(other_path)]
+
+
+def test_late_feed_exception_still_drains_deferred_new_files(tmp_path):
+    from watchdog.events import FileCreatedEvent
+
+    from src.schedulers import watcher as watcher_module
+    from src.schedulers.watcher import WatcherScheduler, _WatchEventHandler
+
+    new_path = tmp_path / 'new.mp4'
+    buffer = _StartupDebounce()
+    handler = _WatchEventHandler(buffer, _StartupTracker())
+    scheduler = WatcherScheduler()
+    scheduler._handler = handler
+
+    class FakeFolder:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def scan_media(self):
+            new_path.write_bytes(b'new')
+            handler.dispatch(FileCreatedEvent(str(new_path)))
+            raise RuntimeError('scan failed')
+
+        def compress_row_candidates(self):
+            return []
+
+    with mock.patch.object(watcher_module, 'Folder', FakeFolder), mock.patch.object(watcher_module.logger, 'exception'):
+        scheduler._feed_configured_path(str(tmp_path))
+
+    assert buffer.added == [str(new_path)], 'feed exception must still drain deferred new files in finally'
+
+
+def test_cancel_feed_tracking_drops_deferred_events(tmp_path):
+    from watchdog.events import FileCreatedEvent
+
+    from src.schedulers.watcher import _WatchEventHandler
+
+    path = tmp_path / 'pending.mp4'
+    path.write_bytes(b'pending')
+    buffer = _StartupDebounce()
+    handler = _WatchEventHandler(buffer, _StartupTracker())
+
+    handler.begin_feed_tracking(str(tmp_path))
+    handler.dispatch(FileCreatedEvent(str(path)))
+    assert buffer.added == []
+    handler.cancel_startup_deferral()
+    handler.end_feed_tracking()
+    assert buffer.added == [], 'cancelled feed must drop deferred events safely'
+
+
+def test_feed_ttl_does_not_expire_handled_paths_mid_drain(tmp_path):
+    from watchdog.events import FileCreatedEvent
+
+    from src.schedulers import watcher as watcher_module
+    from src.schedulers.watcher import _WatchEventHandler
+
+    root = tmp_path / 'feed'
+    root.mkdir()
+    handled = root / 'handled.mp4'
+    modified = root / 'modified.mp4'
+    new_path = root / 'new.mp4'
+    handled.write_bytes(b'handled')
+    modified.write_bytes(b'old')
+    buffer = _StartupDebounce()
+    handler = _WatchEventHandler(buffer, _StartupTracker())
+    clock = [1000.0]
+    advanced = False
+    draining = False
+    deadline_during_drain = []
+    original_normalized = watcher_module._normalized_path
+
+    def normalized_advancing_clock(path_arg):
+        nonlocal advanced
+        if draining and not advanced:
+            deadline_during_drain.append(handler._startup_handled_expires_at)
+            clock[0] += watcher_module.STARTUP_HANDLED_TTL_SECONDS + 1
+            advanced = True
+        return original_normalized(path_arg)
+
+    with (
+        mock.patch.object(watcher_module.time, 'monotonic', side_effect=lambda: clock[0]),
+        mock.patch.object(watcher_module, '_normalized_path', side_effect=normalized_advancing_clock),
+    ):
+        handler.begin_feed_tracking(str(root))
+        handler.record_startup_handled(str(handled))
+        handler.record_startup_handled(str(modified))
+        modified.write_bytes(b'changed')
+        handler.dispatch(FileCreatedEvent(str(handled)))
+        handler.dispatch(FileCreatedEvent(str(modified)))
+        handler.dispatch(FileCreatedEvent(str(new_path)))
+        assert buffer.added == []
+        draining = True
+        handler.end_feed_tracking()
+        draining = False
+        assert advanced, 'feed-pending drain must have advanced the fake clock past the TTL window'
+        assert deadline_during_drain == [None], 'feed drain must not arm TTL before draining pending events'
+        assert buffer.added == [str(modified), str(new_path)], (
+            'unchanged handled path stays skipped while modified/new paths forward'
+        )
+        assert handler._startup_handled_expires_at == clock[0] + watcher_module.STARTUP_HANDLED_TTL_SECONDS
+        handler.dispatch(FileCreatedEvent(str(handled)))
+        assert buffer.added == [str(modified), str(new_path)], (
+            'deadline starts after drain, so handled path stays skipped'
+        )
+        clock[0] = handler._startup_handled_expires_at + 1
+        handler.dispatch(FileCreatedEvent(str(handled)))
+        assert buffer.added[-1] == str(handled), 'TTL starts after drain and expires later'
+
+
+def test_batch_late_feed_defers_sibling_event_until_whole_batch_drains(tmp_path):
+    from types import SimpleNamespace
+
+    from watchdog.events import FileCreatedEvent
+
+    from src.schedulers import watcher as watcher_module
+    from src.schedulers.watcher import WatcherScheduler, _WatchEventHandler
+
+    dir_a = tmp_path / 'a'
+    dir_b = tmp_path / 'b'
+    dir_out = tmp_path / 'out'
+    for directory in (dir_a, dir_b, dir_out):
+        directory.mkdir()
+    existing_b = dir_b / 'existing.mp4'
+    existing_b.write_bytes(b'existing')
+    new_b = dir_b / 'new.mp4'
+    outside = dir_out / 'outside.mp4'
+    outside.write_bytes(b'outside')
+    buffer = _StartupDebounce()
+    handler = _WatchEventHandler(buffer, _StartupTracker())
+    scheduler = WatcherScheduler()
+    scheduler._handler = handler
+    during_scan_a = []
+
+    class FakeFolder:
+        def __init__(self, path, *args, **kwargs):
+            self.path = path
+
+        def scan_media(self):
+            if os.path.realpath(self.path) == os.path.realpath(str(dir_a)):
+                new_b.write_bytes(b'new')
+                handler.dispatch(FileCreatedEvent(str(existing_b)))
+                handler.dispatch(FileCreatedEvent(str(new_b)))
+                handler.dispatch(FileCreatedEvent(str(outside)))
+                during_scan_a.append(list(buffer.added))
+                return []
+            return iter([SimpleNamespace(path=str(existing_b))])
+
+        def compress_row_candidates(self):
+            return []
+
+        @staticmethod
+        def run___(**kwargs):
+            pass
+
+    class Resolver:
+        def media_type_for(self, path, fallback):
+            return fallback
+
+        def duplicate_md5_for(self, path):
+            return 'skip'
+
+    scheduler._resolver = Resolver()
+    with mock.patch.object(watcher_module, 'Folder', FakeFolder):
+        scheduler._feed_configured_paths([str(dir_a), str(dir_b)])
+
+    assert during_scan_a == [[str(outside)]], 'sibling B events must be deferred; outside-watched events stay immediate'
+    assert buffer.added == [str(outside), str(new_b)], (
+        'existing B event skipped after B feed records it; genuinely new B event forwarded once'
+    )
+
+
+def test_feed_tracking_matches_symlinked_root_and_leaf(tmp_path):
+    from watchdog.events import FileCreatedEvent
+
+    from src.schedulers.watcher import _WatchEventHandler
+
+    real_root = tmp_path / 'real_root'
+    real_root.mkdir()
+    link_root = tmp_path / 'link_root'
+    os.symlink(real_root, link_root, target_is_directory=True)
+    leaf_target = tmp_path / 'leaf_target.mp4'
+    leaf_target.write_bytes(b'leaf')
+    leaf_link = link_root / 'leaf.mp4'
+    os.symlink(leaf_target, leaf_link)
+    new_target = tmp_path / 'new_target.mp4'
+    new_target.write_bytes(b'new')
+    new_link = link_root / 'new.mp4'
+    os.symlink(new_target, new_link)
+    buffer = _StartupDebounce()
+    handler = _WatchEventHandler(buffer, _StartupTracker())
+
+    handler.begin_feed_tracking(str(link_root))
+    handler.record_startup_handled(str(leaf_link))
+    handler.dispatch(FileCreatedEvent(str(leaf_link)))
+    handler.dispatch(FileCreatedEvent(str(new_link)))
+    assert buffer.added == [], 'symlinked leaf events under a symlinked root must be deferred'
+    handler.end_feed_tracking()
+    assert buffer.added == [str(new_link)], 'recorded symlink leaf skipped, genuinely new symlink leaf forwarded'

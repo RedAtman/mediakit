@@ -201,7 +201,7 @@ and the single-instance guard work from the first second of a run — not after 
 `SIGTERM`/`SIGINT` goes through `_signal_handler`, which sets the stop event, calls each observer's `stop()` without
 joining the observer itself, and exits without waiting for the backlog. Note that watchdog backend `observer.stop()`
 still stops/joins its emitter threads (e.g. a polling snapshot), so exit may briefly wait on emitter joins; the
-`_stop_event` folder-boundary check covers injected/internal stop events, tests, and `core()`'s `finally` cleanup.
+`_stop_event` folder-boundary check covers injected/internal stop events and tests, while `core()`'s `finally` cancels the deferral and retires the observer only for exits before entering the event loop (backlog exceptions/internal stop); an exception from `_run_event_loop` runs only pid cleanup.
 `MEDIAKIT_PID_DIR` moves the file (containers, tests).
 
 ### Deduplicate Media Files

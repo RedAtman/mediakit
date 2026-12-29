@@ -35,7 +35,7 @@ mediakit/
 | State machine             | `src/schemas.py`                             | Pydantic State model (-3 ignored → -2 failed → 2 finished); keys are written lazily                               |
 | DB engine                 | `src/db.py`                                  | Injectable engine via `get_engine(engine=None)`                                                                  |
 | Scheduler dispatcher      | `src/schedulers/folder.py`                   | MiddlewareScheduler (compress) + _SimpleScheduler (trivial actions, stop)                                        |
-| Watcher scheduler         | `src/schedulers/watcher.py` (1347L)           | Watch mode: Observer + DebounceBuffer + FileStabilityTracker + callbacks.mark_compress_outcome                  |
+| Watcher scheduler         | `src/schedulers/watcher.py` (1479L)           | Watch mode: Observer + DebounceBuffer + FileStabilityTracker + callbacks.mark_compress_outcome                  |
 | Dedupe                    | `src/schedulers/dedupe.py`                   | md5-based dedup: scans watched folders, moves duplicate media copies to macOS Trash (dry-run by default)          |
 | Middleware pattern        | `src/patterns/middleware_context_closure.py` | Runtime ctx.next() enforcement; raises RuntimeError if middleware returns without calling it                     |
 | Config                    | `config.py`                                  | Environment subclass pattern (Development/Testing/Production)                                                    |
@@ -295,10 +295,24 @@ No secrets required: the release uses the default `GITHUB_TOKEN` with
   files (fingerprint differs) process, and a previously recorded path that vanished (moved to `.removed/` or
   compressed away) keeps its tombstone and stays skipped instead of being forwarded to debounce; a future existing
   file with a different fingerprint or expiry processes. The map is FIFO-capped at `STARTUP_HANDLED_MAX` (100k)
-  and expires `STARTUP_HANDLED_TTL_SECONDS` (300 s) after the deferral drain completes (lazy prune on access), bounding idle
-  memory and old-fingerprint false negatives. Cancellation invalidates in-flight dispatches via a generation
-  token. A stop **event** seen during the backlog (`_stop_event` set by tests/internal paths) breaks the folder
-  loop, and `core()`'s `finally` cancels the deferral and retires the observer; production SIGTERM/SIGINT goes
+  and expires `STARTUP_HANDLED_TTL_SECONDS` (300 s) after the deferral drain or outer feed drain completes (lazy
+  prune on access), bounding idle memory and old-fingerprint false negatives. Late-added/reconciled directories
+  (`_feed_configured_paths` batch helper; `_feed_configured_path` delegates to it for a single dir) record into the
+  same map via scoped feed-tracking frames while deferral is inactive: each `begin_feed_tracking(path | paths)` pushes
+  one frame holding every root of the batch (single-dir callers keep passing one path), so a config reload / reconcile
+  batch keeps all roots active for every feed and an event for sibling B during A's `scan_media()` stays parked instead
+  of being forwarded before B records it. Events under an active feed root are parked in a feed-pending map after
+  stability and drained once when the outermost frame ends, through the same fingerprint/tombstone check, while events
+  for other watched directories are forwarded immediately. Each frame stores both the root's canonical realpath and
+  lexical abspath, and containment compares event realpath to canonical root and event lexical abspath to lexical root,
+  so a symlinked root (e.g. macOS `/tmp` -> `/private/tmp`) with a symlink leaf under it still matches. The window does
+  not touch the deferral generation, its begin expires already-stale entries and suspends the TTL deadline for the whole
+  feed window (preserving unexpired entries), and its outer end drains feed-pending with the deadline still suspended,
+  arming a fresh TTL deadline only after the drain completes (same FIFO cap) when no feed/deferral is active.
+  Cancellation invalidates in-flight dispatches via a generation
+  token and drops feed-pending events. A stop **event** seen during the backlog (`_stop_event` set by tests/internal paths) breaks the folder
+  loop, and `core()`'s `finally` cancels the deferral and retires the observer only for exits before entering the
+  event loop (an exception from `_run_event_loop` only runs pid cleanup); production SIGTERM/SIGINT goes
   through `_signal_handler`, which sets the same stop event, stops both observers with `join=False` (outer observer
   join only; watchdog `stop()` still joins its emitter threads), and hard-exits via `_exit_now()` (leaving the backlog
   `finally` unrun). `no_scan_existing` still starts the watcher.
