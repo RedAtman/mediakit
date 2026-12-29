@@ -97,7 +97,6 @@ class _SharedObserverBase:
         self._lock = threading.RLock()
         self._handlers: dict[ObservedWatch, set] = {}
         self._watch_rules: dict[ObservedWatch, tuple[str, bool]] = {}
-        self._emitter_for_watch: dict[ObservedWatch, object] = {}
         self._running = False
         self._stop_event = threading.Event()
         self._event_queue: EventQueue = EventQueue()
@@ -132,16 +131,12 @@ class _SharedObserverBase:
             self._handlers.setdefault(watch, set()).add(event_handler)
             self._watch_rules[watch] = (_canonical(path), recursive)
             self._watch_set_changed()
-            if self._emitter_for_watch:
-                emitter = next(iter(self._emitter_for_watch.values()))
-                self._emitter_for_watch[watch] = emitter
         return watch
 
     def unschedule(self, watch: ObservedWatch) -> None:
         with self._lock:
             self._handlers.pop(watch, None)
             self._watch_rules.pop(watch, None)
-            self._emitter_for_watch.pop(watch, None)
             self._watch_set_changed()
 
     def _handlers_for_event(self, event: FileSystemEvent) -> set:
@@ -193,8 +188,38 @@ class _SharedObserverBase:
         if join and self._dispatcher is not None:
             self._dispatcher.join(timeout=5)
 
+    @staticmethod
+    def _emitter_is_healthy(emitter: _EmitterLike | None, has_watches: bool) -> bool:
+        """A zero-watch observer needs no emitter; active watches require a live one."""
+        if emitter is None:
+            return not has_watches
+        return emitter.is_alive()
+
+    def _delivery_is_live(self) -> bool:
+        """Single liveness predicate: running dispatcher plus emitter health for current watches."""
+        with self._lock:
+            emitter = self._emitter
+            has_watches = bool(self._handlers)
+        dispatcher = self._dispatcher
+        return bool(
+            self._running
+            and dispatcher is not None
+            and dispatcher.is_alive()
+            and self._emitter_is_healthy(emitter, has_watches)
+        )
+
     def is_alive(self) -> bool:
-        return bool(self._running and self._dispatcher is not None and self._dispatcher.is_alive())
+        return self._delivery_is_live()
+
+    def watch_is_live(self, watch: ObservedWatch) -> bool:
+        """Explicit liveness contract: active watch + running delivery + live emitter."""
+        if not self._delivery_is_live():
+            return False
+        with self._lock:
+            if watch not in self._handlers:
+                return False
+            emitter = self._emitter
+        return emitter is not None and emitter.is_alive()
 
     def _start_emitter(self) -> None:
         raise NotImplementedError
@@ -250,7 +275,6 @@ class _SharedObserverBase:
             for watch in affected:
                 self._handlers.pop(watch, None)
                 self._watch_rules.pop(watch, None)
-                self._emitter_for_watch.pop(watch, None)
             if affected:
                 self._watch_set_changed()
         if affected:
@@ -372,8 +396,6 @@ class SharedPollingObserver(_SharedObserverBase):
                 if snapshot is not None and watch not in self._snapshots:
                     self._snapshots[watch] = snapshot
                     self._snapshot_tokens[watch] = token
-                if self._emitter is not None:
-                    self._emitter_for_watch[watch] = self._emitter
         return watch
 
     def unschedule(self, watch: ObservedWatch) -> None:
@@ -401,22 +423,12 @@ class SharedPollingObserver(_SharedObserverBase):
                     self._snapshots[watch] = snap
                     self._snapshot_tokens[watch] = token
             self._emitter = _SharedPollingEmitter(self)
-            self._emitter_for_watch = {watch: self._emitter for watch in self._handlers}
             self._emitter.start()
 
     def _stop_emitter(self) -> None:
         emitter = self._emitter
         if emitter is not None:
             emitter.stop()
-
-    def is_alive(self) -> bool:
-        return bool(
-            self._running
-            and self._dispatcher is not None
-            and self._dispatcher.is_alive()
-            and self._emitter is not None
-            and self._emitter.is_alive()
-        )
 
 
 if _fsevents is not None and FSEventsEmitter is not None:
@@ -504,14 +516,12 @@ class SharedFSEventsObserver(_SharedObserverBase):
             if not paths:
                 self._dirty = False
                 self._emitter = None
-                self._emitter_for_watch = {}
                 return
             emitter = _make_shared_emitter(self._event_queue, paths, self.matches_path, self.timeout)
             setter = getattr(emitter, 'set_root_changed_callback', None)
             if callable(setter):
                 setter(self.handle_root_changed)
             self._emitter = emitter
-            self._emitter_for_watch = {watch: self._emitter for watch in self._handlers}
             self._dirty = False
         emitter.start()
 
@@ -546,11 +556,3 @@ class SharedFSEventsObserver(_SharedObserverBase):
             except Exception:  # noqa: BLE001 — best effort cleanup
                 logger.exception('Failed to retire shared FSEvents emitter during rebuild')
         self._start_emitter()
-
-    def is_alive(self) -> bool:
-        return bool(
-            self._running
-            and self._dispatcher is not None
-            and self._dispatcher.is_alive()
-            and (self._emitter is None or self._emitter.is_alive())
-        )

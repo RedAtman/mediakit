@@ -38,6 +38,16 @@ class WatchdogBackend:
     def sync_observer(self, observer) -> None:
         return None
 
+    def watch_is_live(self, observer, watch) -> bool | None:
+        """Watchdog private emitter lookup stays encapsulated inside the backend."""
+        if observer is not None and not observer.is_alive():
+            return False
+        emitters = getattr(observer, '_emitter_for_watch', None)
+        if not isinstance(emitters, dict):
+            return None
+        emitter = emitters.get(watch)
+        return False if emitter is None else emitter.is_alive()
+
 
 class SharedFSEventsBackend:
     """macOS shared FSEvents stream with a single shared polling fallback."""
@@ -64,13 +74,15 @@ class SharedFSEventsBackend:
         return self._module().SharedPollingObserver(timeout=timeout)
 
     def sync_observer(self, observer) -> None:
-        sync = getattr(observer, 'rebuild_if_dirty', None)
-        if not callable(sync):
-            return
         try:
-            sync()
+            observer.rebuild_if_dirty()
         except Exception as exc:  # noqa: BLE001 — one watch-set sync failure must not kill the loop
             logger.warning('Failed to synchronize shared FSEvents watch set: %s: %s', type(exc).__name__, exc)
+
+    def watch_is_live(self, observer, watch) -> bool | None:
+        if observer is None:
+            return None
+        return bool(observer.watch_is_live(watch))
 
 
 Backend = WatchdogBackend | SharedFSEventsBackend

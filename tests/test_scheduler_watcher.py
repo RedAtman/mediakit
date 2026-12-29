@@ -1051,7 +1051,7 @@ class TestWatcherMultiFolder(TestCase):
         s._feed_existing = mock.Mock()
         s._run_event_loop = mock.Mock()
         s.core(folder='/tmp/media', type='video', max_workers=2, cpu_limit=None, no_scan_existing=True)
-        s._setup_observer.assert_called_once_with('/tmp/media', False, 'video', 2)
+        s._setup_observer.assert_called_once_with('/tmp/media', False, 'video', 2, defer_startup_events=False)
 
 
 class TestParseFolderFile(TestCase):
@@ -1571,9 +1571,9 @@ def test_replacing_the_observer_stops_the_old_one():
 # ---------------------------------------------------------------------------
 # 流丢失的审计 (设计: docs/design/2026-12-09-watcher-stream-loss.md §7.1)
 #
-# 这些测试只用公开接缝: 审计通过模块级 _is_live(observer, watch) 判活, 测试把它替换成
-# 一个纯 dict 查询. 不 mock watchdog 的私有 _emitter_for_watch —— 0.1.21 的假对象用身份
-# 比较, 恰好掩盖了"对错的 observer 静默成功"那个 bug.
+# 这些测试只用公开接缝: 审计通过 backend.watch_is_live(observer, watch) 判活, 测试把它
+# 替换成一个纯 dict 查询. 不 mock watchdog 的私有 _emitter_for_watch —— 0.1.21 的假对象
+# 用身份比较, 恰好掩盖了"对错的 observer 静默成功"那个 bug.
 # ---------------------------------------------------------------------------
 
 
@@ -1593,13 +1593,12 @@ def test_audit_moves_a_dead_stream_to_polling_and_never_touches_fsevents():
     0.1.21 在 231 个 emitter 刚起的当口重排一条流, 把 SystemError 升级成 FSEvents
     内部的 malloc trap, daemon 直接崩死 (2026-12-09 三次实测).
     """
-    from src.schedulers import watcher as watcher_module
 
     scheduler = _scheduler_with_watches({'/dead': True, '/alive': False})
     alive = {rec.watch: path != '/dead' for path, rec in scheduler._watches.items()}
 
     with (
-        mock.patch.object(watcher_module, '_is_live', side_effect=lambda _obs, w: alive[w]),
+        mock.patch.object(scheduler._backend, 'watch_is_live', side_effect=lambda _obs, w: alive[w]),
         mock.patch('src.schedulers.watch_backend.PollingObserver') as polling_cls,
     ):
         scheduler._audit_watches()
@@ -1616,12 +1615,11 @@ def test_audit_moves_a_dead_stream_to_polling_and_never_touches_fsevents():
 
 
 def test_audit_leaves_a_healthy_setup_completely_alone():
-    from src.schedulers import watcher as watcher_module
 
     scheduler = _scheduler_with_watches({'/a': False, '/b': False})
 
     with (
-        mock.patch.object(watcher_module, '_is_live', return_value=True),
+        mock.patch.object(scheduler._backend, 'watch_is_live', return_value=True),
         mock.patch('src.schedulers.watch_backend.PollingObserver') as polling_cls,
     ):
         scheduler._audit_watches()
@@ -1632,11 +1630,10 @@ def test_audit_leaves_a_healthy_setup_completely_alone():
 
 def test_audit_does_not_re_schedule_an_already_polled_folder():
     """已在轮询的目录不能被反复拔插: 那个窗口里它们没人看着."""
-    from src.schedulers import watcher as watcher_module
 
     scheduler = _scheduler_with_watches({'/a': False})
     with (
-        mock.patch.object(watcher_module, '_is_live', return_value=True),
+        mock.patch.object(scheduler._backend, 'watch_is_live', return_value=True),
         mock.patch('src.schedulers.watch_backend.PollingObserver') as polling_cls,
     ):
         scheduler._poll({'/a': False})
@@ -1649,11 +1646,10 @@ def test_audit_does_not_re_schedule_an_already_polled_folder():
 
 def test_audit_does_not_resurrect_a_path_removed_from_the_config():
     """审计遍历的是我们自己的登记表, 不是 watchdog 的映射 —— 删掉的目录不可能复活."""
-    from src.schedulers import watcher as watcher_module
 
     scheduler = _scheduler_with_watches({'/gone': False})
     with (
-        mock.patch.object(watcher_module, '_is_live', return_value=False),
+        mock.patch.object(scheduler._backend, 'watch_is_live', return_value=False),
         mock.patch('src.schedulers.watch_backend.PollingObserver') as polling_cls,
     ):
         scheduler._audit_watches()  # 死 -> 轮询
@@ -1673,7 +1669,7 @@ def test_audit_disables_recovery_when_liveness_cannot_be_read():
 
     scheduler = _scheduler_with_watches({'/a': False})
     with (
-        mock.patch.object(watcher_module, '_is_live', return_value=None),
+        mock.patch.object(scheduler._backend, 'watch_is_live', return_value=None),
         mock.patch('src.schedulers.watch_backend.PollingObserver') as polling_cls,
         mock.patch.object(watcher_module, 'logger') as logger,
     ):
@@ -1787,11 +1783,10 @@ def test_a_poll_start_failure_keeps_the_record_for_the_next_audit():
     删掉的话路径同时从 _watches 和 _watched_paths 消失, 下一次配置变更会把它当新目录,
     在主 observer 上重新建一条 FSEvents 流 —— 正好回到 0.1.21 的崩溃路径.
     """
-    from src.schedulers import watcher as watcher_module
 
     scheduler = _scheduler_with_watches({'/dead': False})
     with (
-        mock.patch.object(watcher_module, '_is_live', return_value=False),
+        mock.patch.object(scheduler._backend, 'watch_is_live', return_value=False),
         mock.patch('src.schedulers.watch_backend.PollingObserver', side_effect=RuntimeError("can't start new thread")),
     ):
         scheduler._audit_watches()  # 不应抛
@@ -1834,10 +1829,11 @@ def test_a_dead_polling_emitter_is_unscheduled_before_rescheduling():
     assert polling_cls.return_value.schedule.call_args[0][1] == '/a'
 
 
-def test_is_live_distinguishes_dead_observer_from_missing_private_map():
+def test_watchdog_backend_watch_is_live_tri_state():
     """三种事实不能混淆: 否则一条怪记录会关掉全部恢复."""
-    from src.schedulers.watcher import _is_live
+    from src.schedulers.watch_backend import WatchdogBackend
 
+    backend = WatchdogBackend()
     watch = object()
     emitter_alive = mock.Mock()
     emitter_alive.is_alive.return_value = True
@@ -1847,28 +1843,31 @@ def test_is_live_distinguishes_dead_observer_from_missing_private_map():
     live_observer = mock.Mock()
     live_observer.is_alive.return_value = True
     live_observer._emitter_for_watch = {watch: emitter_alive}
-    assert _is_live(live_observer, watch) is True
+    assert backend.watch_is_live(live_observer, watch) is True
 
     live_observer._emitter_for_watch = {watch: emitter_dead}
-    assert _is_live(live_observer, watch) is False
+    assert backend.watch_is_live(live_observer, watch) is False
 
     # watch 不在映射里 = 没有 emitter = 没人看
-    assert _is_live(live_observer, object()) is False
+    assert backend.watch_is_live(live_observer, object()) is False
 
     # observer 线程死了 = 也放不出事件, 哪怕 emitter 看着还活着
     dead_observer = mock.Mock()
     dead_observer.is_alive.return_value = False
     dead_observer._emitter_for_watch = {watch: emitter_alive}
-    assert _is_live(dead_observer, watch) is False
+    assert backend.watch_is_live(dead_observer, watch) is False
 
-    # 私有结构整个不存在 = 判断不了
+    # 私有结构整个不存在/形状不对 = 判断不了
     anonymous = mock.Mock(spec=['is_alive'])
-    assert _is_live(anonymous, watch) is None
+    assert backend.watch_is_live(anonymous, watch) is None
+    malformed = mock.Mock()
+    malformed.is_alive.return_value = True
+    malformed._emitter_for_watch = []
+    assert backend.watch_is_live(malformed, watch) is None
 
 
 def test_audit_asks_liveness_of_the_owning_observer():
     """归属选错在真 watchdog 里会返回 False, 于是已轮询的目录被反复重挂."""
-    from src.schedulers import watcher as watcher_module
 
     scheduler = _scheduler_with_watches({'/polled': False})
     with mock.patch('src.schedulers.watch_backend.PollingObserver') as polling_cls:
@@ -1880,7 +1879,7 @@ def test_audit_asks_liveness_of_the_owning_observer():
         seen.append(observer)
         return True
 
-    with mock.patch.object(watcher_module, '_is_live', side_effect=fake_is_live):
+    with mock.patch.object(scheduler._backend, 'watch_is_live', side_effect=fake_is_live):
         scheduler._audit_watches()
 
     assert seen == [polling_cls.return_value], '轮询目录必须去问兜底 observer'
@@ -1910,7 +1909,7 @@ def test_the_exit_path_does_not_join_the_observers():
 def test_a_dead_main_observer_degrades_instead_of_starting_again():
     """死线程不能 start() 第二次: 会抛 RuntimeError 把主循环带走, 抢在审计前面.
 
-    正确行为: 保留引用 (置 None 会让 _is_live 返回 None 而关掉恢复), 记一条 error,
+    正确行为: 保留引用 (置 None 会让 watch_is_live 返回 None 而关掉恢复), 记一条 error,
     让审计把目录降级到轮询.
     """
     from src.schedulers import watcher as watcher_module
@@ -1931,7 +1930,7 @@ def test_a_dead_main_observer_degrades_instead_of_starting_again():
         scheduler._run_event_loop()  # 不应抛
 
     dead.start.assert_not_called()
-    assert scheduler.observer is dead, '不能置 None, 否则 _is_live 返回 None 会关掉恢复'
+    assert scheduler.observer is dead, '不能置 None, 否则 watch_is_live 返回 None 会关掉恢复'
     assert scheduler._observer_degraded is True
     assert any('degrading' in str(c).lower() for c in logger.error.call_args_list), logger.error.call_args_list
 
@@ -1950,7 +1949,7 @@ def test_a_mass_death_degrades_in_batches_to_keep_the_loop_alive():
     }
 
     with (
-        mock.patch.object(watcher_module, '_is_live', return_value=False),
+        mock.patch.object(scheduler._backend, 'watch_is_live', return_value=False),
         mock.patch('src.schedulers.watch_backend.PollingObserver') as polling_cls,
         mock.patch.object(watcher_module, 'logger') as logger,
     ):
@@ -1960,3 +1959,639 @@ def test_a_mass_death_degrades_in_batches_to_keep_the_loop_alive():
     assert any('Degrading' in str(c) for c in logger.warning.call_args_list), logger.warning.call_args_list
     still_streamed = [p for p, r in scheduler._watches.items() if not r.polled]
     assert len(still_streamed) == DEGRADE_BATCH, '其余目录应当保留到下一轮'
+
+
+class _StartupFakeObserver:
+    instances = []
+    order = []
+
+    def __init__(self):
+        self.start = mock.Mock(side_effect=lambda: _StartupFakeObserver.order.append('start'))
+        self.stop = mock.Mock(side_effect=lambda: _StartupFakeObserver.order.append('stop'))
+        self.join = mock.Mock(side_effect=lambda timeout=None: _StartupFakeObserver.order.append('join'))
+        self.handler = None
+        self.schedule = mock.Mock(side_effect=self._schedule)
+        _StartupFakeObserver.instances.append(self)
+
+    @classmethod
+    def reset(cls):
+        cls.instances = []
+        cls.order = []
+
+    def _schedule(self, handler, path, *, recursive=False):
+        _StartupFakeObserver.order.append('schedule')
+        self.handler = handler
+        return mock.Mock(name=f'watch:{path}')
+
+
+class _StartupDebounce:
+    def __init__(self, *args, **kwargs):
+        self.added = []
+
+    def add(self, path):
+        self.added.append(path)
+
+
+class _StartupTracker:
+    def __init__(self, *args, **kwargs):
+        pass
+
+    def wait_until_stable(self, path):
+        return True
+
+
+def _startup_core_patches(debounce):
+    from src.config_file import Settings
+    from src.schedulers import watcher as watcher_module
+
+    _StartupFakeObserver.reset()
+    patchers = [
+        mock.patch('src.schedulers.watch_backend.Observer', _StartupFakeObserver),
+        mock.patch.object(watcher_module, 'DebounceBuffer', return_value=debounce),
+        mock.patch.object(watcher_module, 'FileStabilityTracker', _StartupTracker),
+        mock.patch.object(watcher_module, 'load_settings', return_value=Settings()),
+        mock.patch.object(watcher_module.signal, 'signal'),
+    ]
+    for patcher in patchers:
+        patcher.start()
+    return patchers
+
+
+def _stop_patchers(patchers):
+    for patcher in reversed(patchers):
+        patcher.stop()
+
+
+def test_core_starts_watcher_before_backlog_and_defers_until_drain(tmp_path):
+    import threading
+
+    from watchdog.events import FileCreatedEvent
+
+    from src.schedulers.watcher import WatcherScheduler
+
+    debounce = _StartupDebounce()
+    patchers = _startup_core_patches(debounce)
+    scheduler = WatcherScheduler()
+    scheduler._run_event_loop = mock.Mock()
+    feed_entered = threading.Event()
+    release_feed = threading.Event()
+    errors = []
+
+    def fake_feed(*args, **kwargs):
+        feed_entered.set()
+        assert release_feed.wait(5.0), 'test did not release the blocked backlog'
+        handled = tmp_path / 'handled.mp4'
+        handled.write_bytes(b'handled')
+        scheduler._handler.record_startup_handled(str(handled))
+
+    scheduler._feed_existing = mock.Mock(side_effect=fake_feed)
+
+    def run_core():
+        try:
+            scheduler.core(folder=str(tmp_path), type='video', max_workers=1, cpu_limit=None)
+        except BaseException as exc:  # noqa: BLE001 - surface worker failures in the test
+            errors.append(exc)
+
+    worker = threading.Thread(target=run_core, daemon=True)
+    worker.start()
+    try:
+        assert feed_entered.wait(5.0), 'backlog never started'
+        assert _StartupFakeObserver.order[:2] == ['schedule', 'start'], (
+            'watcher must be scheduled and started before the startup backlog'
+        )
+        handler = _StartupFakeObserver.instances[0].handler
+        handler.dispatch(FileCreatedEvent(str(tmp_path / 'handled.mp4')))
+        handler.dispatch(FileCreatedEvent(str(tmp_path / 'fresh.mp4')))
+        assert debounce.added == [], 'startup events must not enter debounce while backlog runs'
+    finally:
+        release_feed.set()
+        worker.join(timeout=5.0)
+        _stop_patchers(patchers)
+
+    assert not worker.is_alive(), 'core did not finish after backlog release'
+    assert not errors, errors
+    assert debounce.added == [str(tmp_path / 'fresh.mp4')], 'drain must skip backlog-handled paths'
+    scheduler._run_event_loop.assert_called_once()
+
+
+def test_core_starts_multi_watcher_before_backlog(tmp_path):
+    from src.schedulers.watcher import WatcherScheduler
+
+    d1 = tmp_path / 'd1'
+    d2 = tmp_path / 'd2'
+    d1.mkdir()
+    d2.mkdir()
+    debounce = _StartupDebounce()
+    patchers = _startup_core_patches(debounce)
+    scheduler = WatcherScheduler()
+    scheduler._run_event_loop = mock.Mock()
+    feed_order = []
+
+    def fake_feed(*args, **kwargs):
+        feed_order.append((len(_StartupFakeObserver.order), list(_StartupFakeObserver.order), args[0]))
+
+    scheduler._feed_existing = mock.Mock(side_effect=fake_feed)
+    resolved = ([str(d1), str(d2)], [str(d1), str(d2)], None)
+    try:
+        with mock.patch.object(scheduler, '_resolve_watch_paths', return_value=resolved):
+            scheduler.core(folder=str(d1), type='video', max_workers=1, cpu_limit=None)
+    finally:
+        _stop_patchers(patchers)
+
+    assert _StartupFakeObserver.order[:3] == ['schedule', 'schedule', 'start']
+    assert [call[2] for call in feed_order] == [str(d1), str(d2)]
+    assert all(order[:3] == ['schedule', 'schedule', 'start'] for _, order, _ in feed_order)
+
+
+def test_core_no_scan_existing_still_starts_watcher(tmp_path):
+    from src.schedulers.watcher import WatcherScheduler
+
+    debounce = _StartupDebounce()
+    patchers = _startup_core_patches(debounce)
+    scheduler = WatcherScheduler()
+    scheduler._run_event_loop = mock.Mock()
+    scheduler._feed_existing = mock.Mock()
+    try:
+        scheduler.core(folder=str(tmp_path), type='video', max_workers=1, cpu_limit=None, no_scan_existing=True)
+    finally:
+        _stop_patchers(patchers)
+
+    scheduler._feed_existing.assert_not_called()
+    assert _StartupFakeObserver.order[:2] == ['schedule', 'start']
+    assert _StartupFakeObserver.instances[0].handler is not None
+    scheduler._run_event_loop.assert_called_once()
+
+
+def test_stop_during_backlog_does_not_drain_and_retires_observer(tmp_path):
+    from watchdog.events import FileCreatedEvent
+
+    from src.schedulers.watcher import WatcherScheduler
+
+    debounce = _StartupDebounce()
+    patchers = _startup_core_patches(debounce)
+    scheduler = WatcherScheduler()
+    scheduler._run_event_loop = mock.Mock()
+
+    def fake_feed(*args, **kwargs):
+        scheduler._handler.dispatch(FileCreatedEvent(str(tmp_path / 'pending.mp4')))
+        scheduler._stop_event.set()
+
+    scheduler._feed_existing = mock.Mock(side_effect=fake_feed)
+    try:
+        scheduler.core(folder=str(tmp_path), type='video', max_workers=1, cpu_limit=None)
+    finally:
+        _stop_patchers(patchers)
+
+    assert debounce.added == [], 'stop during backlog must not drain pending events'
+    scheduler._run_event_loop.assert_not_called()
+    observer = _StartupFakeObserver.instances[0]
+    observer.stop.assert_called()
+    observer.join.assert_called_once_with(timeout=5)
+    assert scheduler.observer is None
+
+
+def test_exception_during_backlog_retires_observer(tmp_path):
+    from src.schedulers.watcher import WatcherScheduler
+
+    debounce = _StartupDebounce()
+    patchers = _startup_core_patches(debounce)
+    scheduler = WatcherScheduler()
+    scheduler._run_event_loop = mock.Mock()
+    scheduler._feed_existing = mock.Mock(side_effect=RuntimeError('backlog failed'))
+    try:
+        with mock.patch('src.schedulers.watcher.logger'):
+            try:
+                scheduler.core(folder=str(tmp_path), type='video', max_workers=1, cpu_limit=None)
+            except RuntimeError:
+                pass
+            else:
+                raise AssertionError('backlog exception was swallowed')
+    finally:
+        _stop_patchers(patchers)
+
+    observer = _StartupFakeObserver.instances[0]
+    observer.stop.assert_called()
+    observer.join.assert_called_once_with(timeout=5)
+    assert scheduler.observer is None
+
+
+def test_cancel_startup_deferral_discards_inflight_dispatch(tmp_path):
+    import threading
+
+    from watchdog.events import FileCreatedEvent
+
+    from src.schedulers.watcher import _WatchEventHandler
+
+    entered = threading.Event()
+    release = threading.Event()
+
+    class BlockingTracker:
+        def wait_until_stable(self, path):
+            entered.set()
+            assert release.wait(5.0), 'test did not release the blocked tracker'
+            return True
+
+    buffer = _StartupDebounce()
+    handler = _WatchEventHandler(buffer, BlockingTracker())
+    handler.begin_startup_deferral()
+    worker = threading.Thread(
+        target=handler.dispatch, args=(FileCreatedEvent(str(tmp_path / 'inflight.mp4')),), daemon=True
+    )
+    worker.start()
+    try:
+        assert entered.wait(5.0), 'dispatch never reached stability wait'
+        handler.cancel_startup_deferral()
+    finally:
+        release.set()
+        worker.join(timeout=5.0)
+
+    assert not worker.is_alive()
+    assert buffer.added == [], 'cancelled in-flight startup dispatch must not reach debounce'
+    handler.dispatch(FileCreatedEvent(str(tmp_path / 'late.mp4')))
+    assert buffer.added == [], 'dispatches arriving after cancellation must stay suppressed'
+
+
+def test_inflight_startup_dispatch_overlapping_end_is_deduped(tmp_path):
+    import threading
+
+    from watchdog.events import FileCreatedEvent
+
+    from src.schedulers.watcher import _WatchEventHandler
+
+    handled = tmp_path / 'handled.mp4'
+    handled.write_bytes(b'handled')
+    entered = threading.Event()
+    release = threading.Event()
+
+    class BlockingTracker:
+        def wait_until_stable(self, path):
+            entered.set()
+            assert release.wait(5.0), 'test did not release the blocked tracker'
+            return True
+
+    buffer = _StartupDebounce()
+    handler = _WatchEventHandler(buffer, BlockingTracker())
+    handler.begin_startup_deferral()
+    handler.record_startup_handled(str(handled))
+    worker = threading.Thread(target=handler.dispatch, args=(FileCreatedEvent(str(handled)),), daemon=True)
+    worker.start()
+    try:
+        assert entered.wait(5.0), 'dispatch never reached stability wait'
+        handler.end_startup_deferral()
+    finally:
+        release.set()
+        worker.join(timeout=5.0)
+
+    assert not worker.is_alive()
+    assert buffer.added == [], 'in-flight startup dispatch must still be skipped after deferral ends'
+
+
+def test_late_startup_event_skips_unchanged_but_processes_modified(tmp_path):
+    from watchdog.events import FileCreatedEvent
+
+    from src.schedulers.watcher import _WatchEventHandler
+
+    path = tmp_path / 'media.mp4'
+    path.write_bytes(b'one')
+    buffer = _StartupDebounce()
+    handler = _WatchEventHandler(buffer, _StartupTracker())
+
+    handler.begin_startup_deferral()
+    handler.record_startup_handled(str(path))
+    handler.dispatch(FileCreatedEvent(str(path)))
+    handler.end_startup_deferral()
+    assert buffer.added == [], 'pending event for backlog-handled unchanged path must be skipped'
+
+    handler.dispatch(FileCreatedEvent(str(path)))
+    assert buffer.added == [], 'late queued event for unchanged path must be skipped'
+
+    path.write_bytes(b'changed-content')
+    handler.dispatch(FileCreatedEvent(str(path)))
+    assert buffer.added == [str(path)], 'modified file after backlog must still be processed'
+
+
+def test_feed_existing_does_not_record_unresolved_row_path(tmp_path):
+    from types import SimpleNamespace
+
+    from src.schedulers import watcher as watcher_module
+    from src.schedulers.watcher import WatcherScheduler
+
+    missing = tmp_path / 'missing.mp4'
+    row = SimpleNamespace(path=str(missing), dirname=str(tmp_path), title='missing', md5='md5-missing')
+
+    class FakeFolder:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def scan_media(self):
+            return []
+
+        def compress_row_candidates(self):
+            return [row]
+
+        @staticmethod
+        def run___(**kwargs):
+            pass
+
+    handler = mock.Mock()
+    scheduler = WatcherScheduler()
+    scheduler._handler = handler
+    with (
+        mock.patch.object(watcher_module, 'Folder', FakeFolder),
+        mock.patch.object(scheduler, '_running_keys', return_value=set()),
+    ):
+        scheduler._feed_existing(str(tmp_path), 'video', 1)
+    handler.record_startup_handled.assert_not_called()
+
+
+def test_feed_existing_missing_row_stays_pending_when_file_appears_during_backlog(tmp_path):
+    from types import SimpleNamespace
+
+    from watchdog.events import FileCreatedEvent
+
+    from src.schedulers import watcher as watcher_module
+    from src.schedulers.watcher import WatcherScheduler, _WatchEventHandler
+
+    late = tmp_path / 'late.mp4'
+    row = SimpleNamespace(path=str(late), dirname=str(tmp_path), title='late', md5='md5-late')
+
+    class FakeFolder:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def scan_media(self):
+            return []
+
+        def compress_row_candidates(self):
+            return [row]
+
+        @staticmethod
+        def run___(**kwargs):
+            pass
+
+    buffer = _StartupDebounce()
+    handler = _WatchEventHandler(buffer, _StartupTracker())
+    scheduler = WatcherScheduler()
+    scheduler._handler = handler
+
+    handler.begin_startup_deferral()
+    with (
+        mock.patch.object(watcher_module, 'Folder', FakeFolder),
+        mock.patch.object(scheduler, '_running_keys', return_value=set()),
+    ):
+        scheduler._feed_existing(str(tmp_path), 'video', 1)
+        late.write_bytes(b'late')
+        handler.dispatch(FileCreatedEvent(str(late)))
+        assert buffer.added == []
+        handler.end_startup_deferral()
+
+    assert buffer.added == [str(late)], 'missing row path created during backlog must not be treated as handled'
+
+
+def test_startup_handled_vanished_file_stays_skipped_until_recreated(tmp_path):
+    from watchdog.events import FileCreatedEvent
+
+    from src.schedulers.watcher import _WatchEventHandler
+
+    path = tmp_path / 'moved.mp4'
+    path.write_bytes(b'one')
+    buffer = _StartupDebounce()
+    handler = _WatchEventHandler(buffer, _StartupTracker())
+
+    handler.begin_startup_deferral()
+    handler.record_startup_handled(str(path))
+    handler.dispatch(FileCreatedEvent(str(path)))
+    path.unlink()
+    handler.end_startup_deferral()
+    assert buffer.added == [], 'vanished backlog-handled path must not reach debounce'
+
+    handler.dispatch(FileCreatedEvent(str(path)))
+    assert buffer.added == [], 'late event while tombstoned path is missing stays suppressed'
+
+    path.write_bytes(b'different-content')
+    handler.dispatch(FileCreatedEvent(str(path)))
+    assert buffer.added == [str(path)], 'recreated path with a different fingerprint must process'
+
+
+def test_startup_handled_recreated_same_mtime_size_still_processes(tmp_path):
+    from watchdog.events import FileCreatedEvent
+
+    from src.schedulers.watcher import _WatchEventHandler
+
+    path = tmp_path / 'media.mp4'
+    path.write_bytes(b'one')
+    original = path.stat()
+    replacement = tmp_path / 'replacement.mp4'
+    replacement.write_bytes(b'two')
+    os.utime(replacement, ns=(original.st_atime_ns, original.st_mtime_ns))
+    buffer = _StartupDebounce()
+    handler = _WatchEventHandler(buffer, _StartupTracker())
+
+    handler.begin_startup_deferral()
+    handler.record_startup_handled(str(path))
+    handler.dispatch(FileCreatedEvent(str(path)))
+    path.unlink()
+    handler.end_startup_deferral()
+    assert buffer.added == []
+
+    # Same mtime/size but a new inode: replacement file is a different content identity.
+    os.replace(replacement, path)
+    assert path.stat().st_mtime_ns == original.st_mtime_ns
+    assert path.stat().st_size == original.st_size
+    handler.dispatch(FileCreatedEvent(str(path)))
+    assert buffer.added == [str(path)], 'recreated same-mtime/size file with a new inode must process'
+
+
+def test_startup_handled_expires_after_ttl(tmp_path):
+    from watchdog.events import FileCreatedEvent
+
+    from src.schedulers import watcher as watcher_module
+    from src.schedulers.watcher import _WatchEventHandler
+
+    path = tmp_path / 'media.mp4'
+    path.write_bytes(b'one')
+    buffer = _StartupDebounce()
+    handler = _WatchEventHandler(buffer, _StartupTracker())
+    clock = 1000.0
+
+    with mock.patch.object(watcher_module.time, 'monotonic', side_effect=lambda: clock):
+        handler.begin_startup_deferral()
+        handler.record_startup_handled(str(path))
+        handler.end_startup_deferral()
+        clock += watcher_module.STARTUP_HANDLED_TTL_SECONDS - 1
+        handler.dispatch(FileCreatedEvent(str(path)))
+        assert buffer.added == [], 'late event inside grace window stays skipped'
+        clock += 2
+        handler.dispatch(FileCreatedEvent(str(path)))
+        assert buffer.added == [str(path)], 'expired fingerprint entry must not suppress later events'
+
+
+def test_ttl_does_not_expire_handled_paths_mid_drain(tmp_path):
+    from watchdog.events import FileCreatedEvent
+
+    from src.schedulers import watcher as watcher_module
+    from src.schedulers.watcher import _WatchEventHandler
+
+    path = tmp_path / 'media.mp4'
+    path.write_bytes(b'one')
+    buffer = _StartupDebounce()
+    handler = _WatchEventHandler(buffer, _StartupTracker())
+    clock = 1000.0
+    advanced = False
+    draining = False
+    original_normalized = watcher_module._normalized_path
+
+    def monotonic():
+        return clock
+
+    def normalized_advancing_clock(path_arg):
+        nonlocal advanced, clock
+        # Advance fake time inside the pending drain only, without global call counts.
+        if draining and not advanced:
+            clock += watcher_module.STARTUP_HANDLED_TTL_SECONDS + 1
+            advanced = True
+        return original_normalized(path_arg)
+
+    handler.begin_startup_deferral()
+    handler.record_startup_handled(str(path))
+    with (
+        mock.patch.object(watcher_module.time, 'monotonic', side_effect=monotonic),
+        mock.patch.object(watcher_module, '_normalized_path', side_effect=normalized_advancing_clock),
+    ):
+        handler.dispatch(FileCreatedEvent(str(path)))
+        draining = True
+        handler.end_startup_deferral()
+        draining = False
+        assert advanced, 'pending drain must have advanced the fake clock past the TTL window'
+        assert buffer.added == [], 'handled path must survive a drain longer than TTL'
+        assert handler._startup_handled_expires_at == clock + watcher_module.STARTUP_HANDLED_TTL_SECONDS
+        handler.dispatch(FileCreatedEvent(str(path)))
+        assert buffer.added == [], 'deadline starts after drain, so the path stays suppressed'
+        clock = handler._startup_handled_expires_at + 1
+        handler.dispatch(FileCreatedEvent(str(path)))
+        assert buffer.added == [str(path)], 'TTL starts after drain and expires later'
+
+
+def test_record_startup_handled_inactive_skips_filesystem_work(tmp_path):
+    from src.schedulers import watcher as watcher_module
+    from src.schedulers.watcher import _WatchEventHandler
+
+    buffer = _StartupDebounce()
+    handler = _WatchEventHandler(buffer, _StartupTracker())
+    with (
+        mock.patch.object(watcher_module, '_normalized_path') as normalized,
+        mock.patch.object(handler, '_fingerprint') as fingerprint,
+    ):
+        handler.record_startup_handled(str(tmp_path / 'media.mp4'))
+    normalized.assert_not_called()
+    fingerprint.assert_not_called()
+    assert handler._startup_handled == {}
+
+
+def test_record_startup_handled_evicts_oldest_at_capacity(tmp_path):
+    from watchdog.events import FileCreatedEvent
+
+    from src.schedulers import watcher as watcher_module
+    from src.schedulers.watcher import _WatchEventHandler
+
+    paths = []
+    for i in range(3):
+        p = tmp_path / f'f{i}.mp4'
+        p.write_bytes(b'x')
+        paths.append(p)
+    buffer = _StartupDebounce()
+    handler = _WatchEventHandler(buffer, _StartupTracker())
+
+    with mock.patch.object(watcher_module, 'STARTUP_HANDLED_MAX', 2):
+        handler.begin_startup_deferral()
+        for p in paths:
+            handler.record_startup_handled(str(p))
+    assert len(handler._startup_handled) == 2
+    assert os.path.realpath(str(paths[0])) not in handler._startup_handled
+    assert os.path.realpath(str(paths[2])) in handler._startup_handled
+    handler.end_startup_deferral()
+    handler.dispatch(FileCreatedEvent(str(paths[0])))
+    assert buffer.added == [str(paths[0])], 'evicted oldest path must no longer be treated as handled'
+
+
+def test_restarted_startup_deferral_invalidates_inflight_dispatch(tmp_path):
+    import threading
+
+    from watchdog.events import FileCreatedEvent
+
+    from src.schedulers.watcher import _WatchEventHandler
+
+    entered = threading.Event()
+    release = threading.Event()
+
+    class BlockingTracker:
+        def wait_until_stable(self, path):
+            entered.set()
+            assert release.wait(5.0), 'test did not release the blocked tracker'
+            return True
+
+    buffer = _StartupDebounce()
+    handler = _WatchEventHandler(buffer, BlockingTracker())
+    handler.begin_startup_deferral()
+    worker = threading.Thread(
+        target=handler.dispatch, args=(FileCreatedEvent(str(tmp_path / 'inflight.mp4')),), daemon=True
+    )
+    worker.start()
+    try:
+        assert entered.wait(5.0), 'dispatch never reached stability wait'
+        handler.begin_startup_deferral()
+    finally:
+        release.set()
+        worker.join(timeout=5.0)
+
+    assert not worker.is_alive()
+    handler.end_startup_deferral()
+    assert buffer.added == [], 'stale-generation dispatch must be dropped, not queued as pending'
+
+
+def test_feed_existing_records_scanned_and_scheduled_paths(tmp_path):
+    from types import SimpleNamespace
+
+    from watchdog.events import FileCreatedEvent
+
+    from src.schedulers import watcher as watcher_module
+    from src.schedulers.watcher import WatcherScheduler, _WatchEventHandler
+
+    scanned_path = tmp_path / 'scanned.mp4'
+    row_path = tmp_path / 'scheduled.mp4'
+    scanned_path.write_bytes(b'scanned')
+    row_path.write_bytes(b'scheduled')
+    row = SimpleNamespace(path=str(row_path), dirname=str(tmp_path), title='scheduled', md5='md5-scheduled')
+
+    class FakeFolder:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def scan_media(self):
+            return iter([SimpleNamespace(path=str(scanned_path))])
+
+        def compress_row_candidates(self):
+            return [row]
+
+        @staticmethod
+        def run___(**kwargs):
+            pass
+
+    buffer = _StartupDebounce()
+    handler = _WatchEventHandler(buffer, _StartupTracker())
+    scheduler = WatcherScheduler()
+    scheduler._handler = handler
+    handler.begin_startup_deferral()
+    with (
+        mock.patch.object(watcher_module, 'Folder', FakeFolder),
+        mock.patch.object(watcher_module, 'make_media', return_value=SimpleNamespace(path=str(row_path))),
+        mock.patch.object(scheduler, '_running_keys', return_value=set()),
+    ):
+        scheduler._feed_existing(str(tmp_path), 'video', 1)
+
+    handled = {os.path.realpath(p) for p in handler._startup_handled}
+    assert handled == {os.path.realpath(str(scanned_path)), os.path.realpath(str(row_path))}
+    handler.dispatch(FileCreatedEvent(str(scanned_path)))
+    handler.dispatch(FileCreatedEvent(str(row_path)))
+    handler.end_startup_deferral()
+    assert buffer.added == []

@@ -37,6 +37,14 @@ POLLING_FALLBACK_SECONDS = 5.0
 # 审计间隔: 与 config 轮询同频. 1-2s 就够发现死流, 没必要更密.
 AUDIT_INTERVAL_SECONDS = 5.0
 
+# 启动积压指纹表的硬上限. 每条只是 realpath -> (st_dev, st_ino, mtime_ns, size), 100k 条约十几 MB;
+# 超出后按插入顺序淘汰最旧条目 (ponytail: 超大媒体库最老文件的晚到事件会失去去重保护).
+STARTUP_HANDLED_MAX = 100_000
+
+# 启动指纹表的保留期 (自积压结束起算). 晚到/排队启动事件在宽限期内仍按指纹去重,
+# 过期后惰性清空: 既限制空闲内存, 也避免永久保留的旧指纹吞掉同路径的新事件.
+STARTUP_HANDLED_TTL_SECONDS = 300.0
+
 
 # 每次审计最多降多少个目录到轮询. 单个目录出问题 -> 1 个; 整个 observer 死掉 -> 233 个,
 # 而每个轮询线程启动时都要在主线程拍一次全树快照, 全过来会把事件循环卡死.
@@ -57,26 +65,11 @@ class _Watch:
     polled: bool = False
 
 
-def _emitters(observer) -> dict | None:
-    """watchdog 的 watch -> emitter 映射 (私有结构); 拿不到时返回 None."""
-    emitters = getattr(observer, '_emitter_for_watch', None)
-    return emitters if isinstance(emitters, dict) else None
-
-
-def _is_live(observer, watch) -> bool | None:
-    """该 watch 的 emitter 线程还活着吗; None 只表示"私有结构整个拿不到".
-
-    三种事实不能混为一谈: observer 线程已死 -> 重放不出事件 (False); watch 不在映射里 ->
-    没有 emitter 就没人看 (False); 映射本身不存在 -> 判断不了 (None, 停用恢复).
-    把后两者都报成 None 会让一条不健康的记录关掉全局恢复.
-    """
-    if observer is not None and not observer.is_alive():
-        return False
-    emitters = _emitters(observer)
-    if emitters is None:
-        return None
-    emitter = emitters.get(watch)
-    return False if emitter is None else emitter.is_alive()
+def _normalized_path(path: str) -> str:
+    try:
+        return os.path.realpath(path)
+    except OSError, ValueError:
+        return os.path.abspath(path)
 
 
 def _include_categories(media_type: str) -> list[str]:
@@ -109,9 +102,144 @@ class _WatchEventHandler(FileSystemEventHandler):
         self.stability_tracker = stability_tracker
         # 同一轮 watch 里不同目录可以有不同的 --type, 所以类别是"按路径查"而不是整轮一个
         self._categories_for = categories_for or (lambda _path: list(MEDIA_CATEGORIES))
+        # Observer 线程与主线程的积压扫描共享这份状态; 所有读写都在锁内原子切换
+        self._startup_lock = threading.Lock()
+        self._deferring = False
+        # 每次 begin/cancel 都换代号: 在 wait_until_stable 里阻塞的旧 dispatch
+        # 醒来后发现代号变了就不再入队 (取消/重启窗口期间的事件不能漏进来)
+        self._startup_generation = 0
+        self._startup_cancelled = False
+        self._pending: dict[str, str] = {}
+        # 路径 -> 记录时的 (st_dev, st_ino, mtime_ns, size). 只靠"路径出现过"会把积压期间
+        # 被真正改写的文件也吞掉; 带 inode 才能区分"同一份文件"和"删掉后同大小同 mtime
+        # 重建的新文件"
+        self._startup_handled: dict[str, tuple[int, int, int, int]] = {}
+        self._startup_handled_expires_at: float | None = None
+        # 巡检期间结束推迟: dispatch 仍把事件放入 _pending, 由 end_startup_deferral
+        # 循环收尾, 避免排空期间与并发 dispatch 重复入队
+        self._startup_draining = False
 
     def include_categories(self, path: str) -> list[str]:
         return list(self._categories_for(path))
+
+    @staticmethod
+    def _fingerprint(path: str) -> tuple[int, int, int, int] | None:
+        try:
+            st = os.stat(path)
+        except OSError:
+            return None
+        return (st.st_dev, st.st_ino, st.st_mtime_ns, st.st_size)
+
+    def begin_startup_deferral(self) -> None:
+        """在启动积压开始前接管事件, 积压结束后由 end_startup_deferral 一次性放行."""
+        with self._startup_lock:
+            self._deferring = True
+            self._startup_cancelled = False
+            self._startup_generation += 1
+            self._pending.clear()
+            self._startup_handled.clear()
+            self._startup_handled_expires_at = None
+            self._startup_draining = False
+
+    def record_startup_handled(self, path: str | None) -> None:
+        """记录启动积压实际拥有的文件 (路径 + 指纹); 只在推迟窗口内生效."""
+        if not path:
+            return
+        # 先做无文件系统调用的廉价检查: 热重载/reconcile 在推迟结束后仍会调用这里
+        with self._startup_lock:
+            if not self._deferring:
+                return
+            generation = self._startup_generation
+        normalized = _normalized_path(path)
+        fingerprint = self._fingerprint(normalized)
+        # 文件此刻不存在就不能记: 积压期间新建出来的同名文件必须走延迟事件
+        if fingerprint is None:
+            return
+        with self._startup_lock:
+            if not self._deferring or generation != self._startup_generation:
+                return
+            self._expire_startup_handled_locked()
+            if normalized not in self._startup_handled and len(self._startup_handled) >= STARTUP_HANDLED_MAX:
+                self._startup_handled.pop(next(iter(self._startup_handled)))
+            self._startup_handled[normalized] = fingerprint
+
+    def _expire_startup_handled_locked(self) -> bool:
+        deadline = self._startup_handled_expires_at
+        if deadline is None or time.monotonic() < deadline:
+            return False
+        self._startup_handled.clear()
+        self._startup_handled_expires_at = None
+        return True
+
+    def _startup_handled_blocks(self, normalized: str, *, generation: int) -> bool:
+        """该路径是否仍被积压指纹表抑制. stat 在锁外, 锁内只做状态/指纹比较."""
+        with self._startup_lock:
+            if self._startup_cancelled or generation != self._startup_generation:
+                return True
+            if self._expire_startup_handled_locked():
+                return False
+            recorded = self._startup_handled.get(normalized)
+            if recorded is None:
+                return False
+        current = self._fingerprint(normalized)
+        with self._startup_lock:
+            if self._startup_cancelled or generation != self._startup_generation:
+                return True
+            if self._expire_startup_handled_locked():
+                return False
+            recorded_now = self._startup_handled.get(normalized)
+            if recorded_now is None:
+                return False
+            if current is None:
+                # 积压拥有的文件之后被移走/删除: 保留墓碑, 不把晚到事件交给 DebounceBuffer
+                # (那只会换来 missing-file 警告); 等宽限期过期或同名文件以不同指纹重建时再放行
+                return True
+            if current == recorded_now:
+                return True
+            # 指纹变了 (文件被改写): 记录失效, 后续事件照常放行
+            self._startup_handled.pop(normalized, None)
+            return False
+
+    def end_startup_deferral(self) -> None:
+        """结束推迟并排空待放行事件 (跳过仍被积压拥有的路径).
+
+        排空期间 _deferring=False 但 _startup_draining=True, 新到事件继续进 _pending
+        由本循环收尾; 指纹 TTL 起点推迟到排空结束, 大目录排空不会中途放行旧路径.
+        """
+        with self._startup_lock:
+            self._deferring = False
+            self._startup_draining = True
+            self._startup_handled_expires_at = None
+            generation = self._startup_generation
+        while True:
+            with self._startup_lock:
+                if self._startup_cancelled or generation != self._startup_generation:
+                    return
+                if not self._pending:
+                    self._startup_draining = False
+                    if self._startup_handled:
+                        self._startup_handled_expires_at = time.monotonic() + STARTUP_HANDLED_TTL_SECONDS
+                    break
+                pending = list(self._pending.values())
+                self._pending.clear()
+            to_add: list[str] = []
+            for path in pending:
+                normalized = _normalized_path(path)
+                if not self._startup_handled_blocks(normalized, generation=generation):
+                    to_add.append(path)
+            for path in to_add:
+                self.debounce_buffer.add(path)
+
+    def cancel_startup_deferral(self) -> None:
+        """停止请求到来时丢弃推迟事件并作废在飞的启动 dispatch."""
+        with self._startup_lock:
+            self._deferring = False
+            self._startup_draining = False
+            self._startup_cancelled = True
+            self._startup_generation += 1
+            self._pending.clear()
+            self._startup_handled.clear()
+            self._startup_handled_expires_at = None
 
     def dispatch(self, event):
         if event.is_directory:
@@ -119,9 +247,9 @@ class _WatchEventHandler(FileSystemEventHandler):
         if event.event_type not in ('created', 'modified', 'moved'):
             return
         if event.event_type == 'moved':
-            path = event.dest_path
+            path = os.fsdecode(event.dest_path)
         else:
-            path = event.src_path
+            path = os.fsdecode(event.src_path)
         if '/_[' in path or '/.removed/' in path:
             return
         # 扩展名类别闸门: .DS_Store / ._xxx / --type 之外的扩展名在这里就出去.
@@ -130,8 +258,41 @@ class _WatchEventHandler(FileSystemEventHandler):
         if guess(path) not in self._categories_for(path):
             return
         logger.info(f'File event detected: {event.event_type} {path}')
-        if self.stability_tracker.wait_until_stable(path):
-            self.debounce_buffer.add(path)
+        with self._startup_lock:
+            if self._startup_cancelled:
+                return
+            generation = self._startup_generation
+        if not self.stability_tracker.wait_until_stable(path):
+            return
+        normalized = _normalized_path(path)
+        with self._startup_lock:
+            if self._startup_cancelled or generation != self._startup_generation:
+                return
+            if self._deferring or self._startup_draining:
+                self._pending.setdefault(normalized, path)
+                return
+            if self._expire_startup_handled_locked():
+                recorded = None
+            else:
+                recorded = self._startup_handled.get(normalized)
+        # 积压结束后才被派发的迟到/排队启动事件也要过指纹表; 真正改写过的新内容
+        # 指纹已变, 会被放行
+        current = self._fingerprint(normalized) if recorded is not None else None
+        with self._startup_lock:
+            if self._startup_cancelled or generation != self._startup_generation:
+                return
+            if self._deferring or self._startup_draining:
+                self._pending.setdefault(normalized, path)
+                return
+            if self._expire_startup_handled_locked():
+                recorded_now = None
+            else:
+                recorded_now = self._startup_handled.get(normalized)
+            if recorded_now is not None:
+                if current is None or current == recorded_now:
+                    return
+                self._startup_handled.pop(normalized, None)
+        self.debounce_buffer.add(path)
 
 
 _thread_context = threading.local()
@@ -176,10 +337,7 @@ class WatcherScheduler:
 
     @staticmethod
     def _normalize_path(path: str) -> str:
-        try:
-            return os.path.realpath(path)
-        except (OSError, ValueError) as _:
-            return os.path.abspath(path)
+        return _normalized_path(path)
 
     def __init__(self):
         self._stop_event = threading.Event()
@@ -467,7 +625,7 @@ class WatcherScheduler:
         if self.observer is not None:
             self._backend.sync_observer(self.observer)
 
-    def _setup_observer(self, path: str, recursive: bool, media_type: str, max_workers: int):
+    def _make_handler(self, media_type: str, max_workers: int, defer_startup_events: bool):
         buffer = DebounceBuffer(
             calm_period=5.0,
             max_flush_interval=60.0,
@@ -479,7 +637,15 @@ class WatcherScheduler:
             tracker,
             lambda event_path: _include_categories(self._resolver.media_type_for(event_path, media_type)),
         )
+        if defer_startup_events:
+            handler.begin_startup_deferral()
         self._handler = handler
+        return handler
+
+    def _setup_observer(
+        self, path: str, recursive: bool, media_type: str, max_workers: int, *, defer_startup_events: bool = False
+    ):
+        handler = self._make_handler(media_type, max_workers, defer_startup_events)
 
         self._retire_observer()
         self.observer = self._make_observer()
@@ -534,7 +700,11 @@ class WatcherScheduler:
 
     def _feed_existing(self, path: str, media_type: str, max_workers: int):
         folder = Folder(path, media_type, duplicate_policy_for=self._resolver.duplicate_md5_for)
-        folder.scan_media()
+        scanned = folder.scan_media()
+        handler = self._handler
+        if handler is not None:
+            for media in scanned or ():
+                handler.record_startup_handled(getattr(media, 'path', None))
         try:
             rows = folder.compress_row_candidates()
         except Exception as exc:
@@ -574,6 +744,10 @@ class WatcherScheduler:
                                 if media is not None:
                                     break
                     if media is not None:
+                        # 只有真正被积压接管 (解析到磁盘文件并生成任务) 的路径才记指纹;
+                        # 缺失的 DB 行路径不记, 否则积压期间新建的文件会被当成已处理吞掉
+                        if handler is not None:
+                            handler.record_startup_handled(media.path)
                         tasks.append(_make_watched_task(scheduler, media, self._compress_opts))
                 Folder.run___(tasks=tasks, max_workers=max_workers, callback_list=[self._batch_callback])
             except Exception as exc:
@@ -802,8 +976,9 @@ class WatcherScheduler:
         while not self._stop_event.is_set():
             if self.observer is not None and not self.observer.is_alive():
                 # 线程只能 start 一次: 再调 start() 会抛 RuntimeError 把主循环带走.
-                # 保留引用 (置 None 会让 _is_live 返回 None 而关掉恢复), 让审计看到
-                # "主人已死" 并把目录逐批降级到轮询 —— 这才是 observer 死亡的恢复路径
+                # 保留引用 (两个后端在 observer 为 None 时 watch_is_live 都返回 None,
+                # 会关掉恢复); 让审计看到 "主人已死" 并把目录逐批降级到轮询 —— 这才是
+                # observer 死亡的恢复路径
                 if not self._observer_degraded:
                     logger.error('FSEvents observer died; degrading folders to polling in batches')
                     self._observer_degraded = True
@@ -834,7 +1009,7 @@ class WatcherScheduler:
             if rec.watch is None:
                 dead[path] = rec.recursive  # 上次没挂上, 再试
                 continue
-            live = _is_live(self.fallback_observer if rec.polled else self.observer, rec.watch)
+            live = self._backend.watch_is_live(self.fallback_observer if rec.polled else self.observer, rec.watch)
             if live is None:
                 unknown += 1
             elif not live:
@@ -954,19 +1129,16 @@ class WatcherScheduler:
         except Exception:  # noqa: BLE001 — 关闭路径不该因为节流子系统再抛一次
             logger.exception('Failed to shut down CPU throttling')
 
-    def _setup_multi_observer(self, paths: list[str], recursive: bool, media_type: str, max_workers: int):
-        buffer = DebounceBuffer(
-            calm_period=5.0,
-            max_flush_interval=60.0,
-            callback=partial(self._flush_callback, media_type=media_type, max_workers=max_workers),
-        )
-        tracker = FileStabilityTracker(sample_interval=1.0, stable_samples=3, timeout=30.0)
-        handler = _WatchEventHandler(
-            buffer,
-            tracker,
-            lambda event_path: _include_categories(self._resolver.media_type_for(event_path, media_type)),
-        )
-        self._handler = handler
+    def _setup_multi_observer(
+        self,
+        paths: list[str],
+        recursive: bool,
+        media_type: str,
+        max_workers: int,
+        *,
+        defer_startup_events: bool = False,
+    ):
+        handler = self._make_handler(media_type, max_workers, defer_startup_events)
 
         # New Observer + clear stale state so the dict matches what this Observer
         # actually schedules (callers may pass a subset when adding late paths).
@@ -1131,8 +1303,24 @@ class WatcherScheduler:
         self._hard_exit_allowed = True
         self._adopt_previous_tasks()
         self._write_pid_file()
+        entered_event_loop = False
+        defer_startup = not no_scan_existing
         try:
-            if not no_scan_existing:
+            # 先起监听再扫积压: 扫描期间的新文件不会掉进扫描到监听之间的空窗.
+            if len(valid_paths) == 1:
+                self._setup_observer(
+                    valid_paths[0],
+                    self._resolver.recursive_for(valid_paths[0], recursive),
+                    media_type,
+                    max_workers,
+                    defer_startup_events=defer_startup,
+                )
+            else:
+                self._setup_multi_observer(
+                    valid_paths, recursive, media_type, max_workers, defer_startup_events=defer_startup
+                )
+
+            if defer_startup:
                 logger.info('Scanning existing media files...')
                 for p in valid_paths:
                     if self._stop_event.is_set():
@@ -1144,15 +1332,16 @@ class WatcherScheduler:
                     )
 
             if not self._stop_event.is_set():
-                if len(valid_paths) == 1:
-                    self._setup_observer(
-                        valid_paths[0], self._resolver.recursive_for(valid_paths[0], recursive), media_type, max_workers
-                    )
-                else:
-                    self._setup_multi_observer(valid_paths, recursive, media_type, max_workers)
+                if defer_startup and self._handler is not None:
+                    self._handler.end_startup_deferral()
                 logger.info('Watch is running. Waiting for file changes...')
+                entered_event_loop = True
                 self._run_event_loop()
         finally:
+            if not entered_event_loop:
+                if self._handler is not None:
+                    self._handler.cancel_startup_deferral()
+                self._retire_observer()
             self._cleanup_pid_file()
 
         logger.info('Watch session ended.')

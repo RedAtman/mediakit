@@ -161,8 +161,11 @@ mediakit stop --force
 | `--force` | 立即杀死所有 mediakit 和 ffmpeg 进程 | `False` |
 
 守护进程会在**开始压缩启动积压之前**就写好 `~/.mediakit/daemon.pid`，所以 `mediakit stop` 与单实例守卫从第一秒
-就生效，而不是等积压压完。积压期间收到停止请求会在**下一个目录边界**退出。`MEDIAKIT_PID_DIR` 可以把文件挪到
-别处（容器、测试）。
+就生效，而不是等积压压完。生产路径上的 `SIGTERM`/`SIGINT` 经 `_signal_handler` 设置停止事件、在不 join 外层
+observer 的情况下调用各 observer 的 `stop()`，随后立即退出、不等待积压；但 watchdog 后端的 `observer.stop()`
+仍会停止并 join 自己的 emitter 线程（例如正在拍快照的轮询线程），所以退出可能短暂等待 emitter join。
+`_stop_event` 的目录边界检查只覆盖注入/内部停止路径、测试以及 `core()` 的 `finally` 清理。`MEDIAKIT_PID_DIR`
+可以把文件挪到别处（容器、测试）。
 
 ### 媒体去重
 

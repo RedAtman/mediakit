@@ -35,7 +35,7 @@ mediakit/
 | State machine             | `src/schemas.py`                             | Pydantic State model (-3 ignored → -2 failed → 2 finished); keys are written lazily                               |
 | DB engine                 | `src/db.py`                                  | Injectable engine via `get_engine(engine=None)`                                                                  |
 | Scheduler dispatcher      | `src/schedulers/folder.py`                   | MiddlewareScheduler (compress) + _SimpleScheduler (trivial actions, stop)                                        |
-| Watcher scheduler         | `src/schedulers/watcher.py` (1158L)           | Watch mode: Observer + DebounceBuffer + FileStabilityTracker + callbacks.mark_compress_outcome                  |
+| Watcher scheduler         | `src/schedulers/watcher.py` (1347L)           | Watch mode: Observer + DebounceBuffer + FileStabilityTracker + callbacks.mark_compress_outcome                  |
 | Dedupe                    | `src/schedulers/dedupe.py`                   | md5-based dedup: scans watched folders, moves duplicate media copies to macOS Trash (dry-run by default)          |
 | Middleware pattern        | `src/patterns/middleware_context_closure.py` | Runtime ctx.next() enforcement; raises RuntimeError if middleware returns without calling it                     |
 | Config                    | `config.py`                                  | Environment subclass pattern (Development/Testing/Production)                                                    |
@@ -280,10 +280,32 @@ No secrets required: the release uses the default `GITHUB_TOKEN` with
   to sit just before `_run_event_loop`) left the daemon doing hours of real work with no pid file, so `mediakit
   stop` said "No running daemon found" and the single-instance guard had nothing to read — a second watcher
   would happily compress the same files into the same output dirs. Signals are installed before the backlog too,
-  and the drain checks `_stop_event` between folders (a folder boundary is the safe exit point). Cleanup only
+  and the drain checks `_stop_event` between folders (the safe exit point for injected/internal stop events and tests;
+  production SIGTERM/SIGINT goes through `_signal_handler` — see the startup backlog bullet). Cleanup only
   unlinks a pid file that still contains our own pid, and `src/file/pid.py` owns the path for both the scheduler
   and `_stop()` — tests point `MEDIAKIT_PID_DIR` at tmp, because a test run used to write *and delete* the real
   `~/.mediakit/daemon.pid`, silently disarming a running daemon
+- **Startup backlog runs with the watcher already live** — `core()` schedules and starts the observer(s) before
+  `_feed_existing()` drains existing media; `_WatchEventHandler` defers stable events into a pending set during
+  the backlog and after backlog completes drains/hands them to `DebounceBuffer` itself. `_feed_existing()` records
+  as normalized path -> `(st_dev, st_ino, mtime_ns, size)` fingerprint every media returned by `scan_media()` (even
+  terminal/non-candidate rows) and every candidate row resolved to an on-disk file and scheduled; paths missing at
+  record time are never recorded. Including the inode keeps a same-mtime/same-size recreated file distinct from
+  the vanished original. Pending/late/in-flight startup events whose fingerprint still matches are skipped; modified
+  files (fingerprint differs) process, and a previously recorded path that vanished (moved to `.removed/` or
+  compressed away) keeps its tombstone and stays skipped instead of being forwarded to debounce; a future existing
+  file with a different fingerprint or expiry processes. The map is FIFO-capped at `STARTUP_HANDLED_MAX` (100k)
+  and expires `STARTUP_HANDLED_TTL_SECONDS` (300 s) after the deferral drain completes (lazy prune on access), bounding idle
+  memory and old-fingerprint false negatives. Cancellation invalidates in-flight dispatches via a generation
+  token. A stop **event** seen during the backlog (`_stop_event` set by tests/internal paths) breaks the folder
+  loop, and `core()`'s `finally` cancels the deferral and retires the observer; production SIGTERM/SIGINT goes
+  through `_signal_handler`, which sets the same stop event, stops both observers with `join=False` (outer observer
+  join only; watchdog `stop()` still joins its emitter threads), and hard-exits via `_exit_now()` (leaving the backlog
+  `finally` unrun). `no_scan_existing` still starts the watcher.
+  Liveness checks are a backend contract (`watch_is_live(observer, watch)` returning True/False/None): watchdog
+  keeps its private `_emitter_for_watch` lookup inside `WatchdogBackend`, shared observers report from their own
+  active-handler and emitter state (no fabricated `_emitter_for_watch`), and
+  `SharedFSEventsBackend.sync_observer()` calls `rebuild_if_dirty()` directly.
 - **The repo plist names the Homebrew entry point** (`/opt/homebrew/bin/mediakit`, Apple Silicon prefix) — a
   source checkout points `ProgramArguments` back at `<repo>/.venv/bin/mediakit`; `WorkingDirectory` stays at the
   directory owning `.env`/`db.db`/`logs/` either way. In the frozen onefile build the pid file records the

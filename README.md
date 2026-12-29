@@ -197,9 +197,12 @@ mediakit stop --force
 | `--force` | Immediately kill all mediakit and ffmpeg processes | `False` |
 
 The daemon writes `~/.mediakit/daemon.pid` **before** it starts compressing the startup backlog, so `mediakit stop`
-and the single-instance guard work from the first second of a run — not after the backlog finishes. During that
-drain a stop request takes effect at the next folder boundary. `MEDIAKIT_PID_DIR` moves the file (containers,
-tests).
+and the single-instance guard work from the first second of a run — not after the backlog finishes. Production
+`SIGTERM`/`SIGINT` goes through `_signal_handler`, which sets the stop event, calls each observer's `stop()` without
+joining the observer itself, and exits without waiting for the backlog. Note that watchdog backend `observer.stop()`
+still stops/joins its emitter threads (e.g. a polling snapshot), so exit may briefly wait on emitter joins; the
+`_stop_event` folder-boundary check covers injected/internal stop events, tests, and `core()`'s `finally` cleanup.
+`MEDIAKIT_PID_DIR` moves the file (containers, tests).
 
 ### Deduplicate Media Files
 

@@ -224,8 +224,8 @@ class TestSharedFSEventsObserver:
             observer.start()
             assert len(written) == 1
             assert len(written[0].paths) == 12
-            assert set(observer._emitter_for_watch.values()) == {written[0]}
-            assert all(observer._emitter_for_watch[w] is written[0] for w in watches)
+            assert not hasattr(observer, '_emitter_for_watch')
+            assert all(observer.watch_is_live(w) for w in watches)
 
             observer.schedule(handler, '/tmp/shared-new', recursive=False)
             observer.rebuild_if_dirty()
@@ -239,6 +239,132 @@ class TestSharedFSEventsObserver:
             assert len(written[2].paths) == 12
             assert '/tmp/shared-0' not in written[2].paths
             observer.stop()
+
+    def test_shared_observer_zero_watch_is_alive(self):
+        observer = _shared().SharedFSEventsObserver()
+        assert observer.is_alive() is False
+        observer.start()
+        try:
+            assert observer._emitter is None
+            assert observer.is_alive() is True, 'running zero-watch shared observer is healthy'
+        finally:
+            observer.stop()
+            observer.join(timeout=2.0)
+        assert observer.is_alive() is False
+
+    def test_shared_observer_removing_last_watch_stays_alive(self):
+        observer = _shared().SharedFSEventsObserver()
+        created = []
+
+        def factory(event_queue, paths, matches, timeout):
+            emitter = _FakeEmitter(event_queue, paths, matches, timeout)
+            created.append(emitter)
+            return emitter
+
+        with mock.patch.object(_shared(), '_make_shared_emitter', side_effect=factory):
+            watch = observer.schedule(object(), '/tmp/shared-last', recursive=False)
+            observer.start()
+            try:
+                observer.unschedule(watch)
+                observer.rebuild_if_dirty()
+                assert len(created) == 1, 'zero-watch rebuild must not create a new emitter'
+                assert created[0].stopped
+                assert observer._emitter is None
+                assert observer._dispatcher is not None and observer._dispatcher.is_alive()
+                assert observer.is_alive() is True, 'removing the last watch must not report the observer dead'
+            finally:
+                observer.stop()
+                observer.join(timeout=2.0)
+
+    def test_shared_observer_active_watch_without_emitter_is_not_alive(self):
+        observer = _shared().SharedFSEventsObserver()
+        with mock.patch.object(_shared(), '_make_shared_emitter', side_effect=lambda *args: _FakeEmitter(*args)):
+            observer.schedule(object(), '/tmp/shared-active', recursive=False)
+            observer.start()
+            try:
+                assert observer.is_alive() is True
+                observer._emitter = None
+                assert observer.is_alive() is False, 'active watch requires a live emitter'
+            finally:
+                observer.stop()
+                observer.join(timeout=2.0)
+
+    def test_shared_observer_watch_is_live_tracks_handlers_and_emitter(self, tmp_path):
+        observer = _shared().SharedFSEventsObserver()
+        created = []
+
+        def factory(event_queue, paths, matches, timeout):
+            emitter = _FakeEmitter(event_queue, paths, matches, timeout)
+            created.append(emitter)
+            return emitter
+
+        d1 = tmp_path / 'one'
+        d2 = tmp_path / 'two'
+        d1.mkdir()
+        d2.mkdir()
+        with mock.patch.object(_shared(), '_make_shared_emitter', side_effect=factory):
+            w1 = observer.schedule(object(), str(d1), recursive=False)
+            w2 = observer.schedule(object(), str(d2), recursive=False)
+            assert observer.watch_is_live(w1) is False, 'not started yet'
+            observer.start()
+            try:
+                assert observer.watch_is_live(w1) is True
+                assert observer.watch_is_live(w2) is True
+                observer.handle_root_changed(str(d1))
+                assert observer.watch_is_live(w1) is False, 'detached watch must not report live'
+                assert observer.watch_is_live(w2) is True, 'other watches stay live after root change'
+                created[0].alive = False
+                assert observer.watch_is_live(w2) is False, 'dead emitter is not live'
+            finally:
+                observer.stop()
+
+    def test_shared_polling_observer_watch_is_live(self, tmp_path):
+        observer = _shared().SharedPollingObserver(timeout=0.05)
+        collector = _Collector()
+        watch = observer.schedule(collector, str(tmp_path), recursive=False)
+        other_dir = tmp_path / 'other'
+        other_dir.mkdir()
+        other_watch = observer.schedule(collector, str(other_dir), recursive=False)
+        assert observer.watch_is_live(watch) is False
+        observer.start()
+        try:
+            assert observer.watch_is_live(watch) is True
+            assert observer.watch_is_live(other_watch) is True
+            observer.unschedule(watch)
+            assert observer._emitter is not None and observer._emitter.is_alive()
+            assert observer.watch_is_live(watch) is False, 'unscheduled watch must not stay live'
+            assert observer.watch_is_live(other_watch) is True, 'scheduled watch stays live'
+            emitter = observer._emitter
+            emitter._stop_event.set()
+            emitter._thread.join(timeout=2.0)
+            assert observer.watch_is_live(other_watch) is False, (
+                'dead polling emitter is not live even while watch is still scheduled'
+            )
+            assert observer.is_alive() is False
+        finally:
+            observer.stop()
+            observer.join(timeout=2.0)
+
+    def test_shared_backend_sync_uses_explicit_rebuild_contract(self):
+        backend = SharedFSEventsBackend()
+        observer = mock.Mock()
+        backend.sync_observer(observer)
+        observer.rebuild_if_dirty.assert_called_once_with()
+
+        broken = mock.Mock()
+        broken.rebuild_if_dirty.side_effect = RuntimeError('boom')
+        module_logger = SharedFSEventsBackend.sync_observer.__globals__['logger']
+        with mock.patch.object(module_logger, 'warning') as warning:
+            backend.sync_observer(broken)
+        warning.assert_called_once()
+
+        missing = object()
+        with mock.patch.object(module_logger, 'warning') as warning:
+            backend.sync_observer(missing)
+        warning.assert_called_once()
+        assert warning.call_args.args[1] == 'AttributeError'
+
+        assert backend.watch_is_live(None, object()) is None
 
     def test_recovery_never_recreates_fsevents_when_emitter_is_dead(self):
         observer = _shared().SharedFSEventsObserver()
@@ -648,9 +774,10 @@ class TestWatcherSharedBackend:
                 assert type(scheduler.fallback_observer).__name__ == 'SharedPollingObserver'
                 assert scheduler._watches[str(d1)].polled
                 assert scheduler._watches[str(d2)].polled
-                fallback_emitters = list(scheduler.fallback_observer._emitter_for_watch.values())
-                assert len(fallback_emitters) == 2
-                assert all(emitter is fallback_emitters[0] for emitter in fallback_emitters)
+                fallback = scheduler.fallback_observer
+                assert not hasattr(fallback, '_emitter_for_watch')
+                assert fallback.watch_is_live(scheduler._watches[str(d1)].watch)
+                assert fallback.watch_is_live(scheduler._watches[str(d2)].watch)
                 assert len([t for t in threading.enumerate() if t.name == 'shared-polling']) == 1
 
                 d3 = tmp_path / 'c'
@@ -822,6 +949,9 @@ class TestSharedObserverRoutesAndShutdown:
 
         assert w1 not in observer._handlers
         assert w2 in observer._handlers
+        assert observer.watch_is_live(w1) is False
+        assert observer.watch_is_live(w2) is False, 'never started, so no live emitter yet'
+        assert not hasattr(observer, '_emitter_for_watch')
         assert not observer.matches_path(str(d1 / 'x.mp4'))
         assert observer.matches_path(str(d2 / 'x.mp4'))
         assert observer._dirty is True
