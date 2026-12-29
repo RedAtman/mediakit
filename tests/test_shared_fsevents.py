@@ -560,8 +560,9 @@ class TestSharedPollingObserver:
                     baseline = observer._snapshots[replacement]
                 assert baseline is schedule_baseline
                 old_snapshot = poller_snapshots[0]
-                diff = DirectorySnapshotDiff(schedule_baseline, old_snapshot)
-                assert any(name.endswith('new.mp4') for name in diff.files_deleted)
+                new_path = str(watch_dir / 'new.mp4')
+                assert new_path in schedule_baseline.paths
+                assert new_path not in old_snapshot.paths
                 assert collector.snapshot() == []
         finally:
             release.set()
